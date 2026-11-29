@@ -125,12 +125,67 @@ class TorPostClient(TorClient):
           ``(filename, data)``, ``(filename, data, content_type)`` or open file
           objects.  Plain form fields may accompany them through ``data``.
         """
+        return self._body_request(
+            "POST",
+            url,
+            json=json,
+            data=data,
+            files=files,
+            headers=headers,
+            follow_redirects=follow_redirects,
+            allow_clearnet=allow_clearnet,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            max_redirects=max_redirects,
+            client_auth_key=client_auth_key,
+        )
+
+    def get(self, url: str, **kwargs: Any) -> dict:
+        """GET through the body-capable transport (a body is allowed)."""
+        return self._body_request("GET", url, **kwargs)
+
+    def put(self, url: str, **kwargs: Any) -> dict:
+        """PUT; takes the same body arguments as :meth:`post`."""
+        return self._body_request("PUT", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> dict:
+        """PATCH; takes the same body arguments as :meth:`post`."""
+        return self._body_request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> dict:
+        """DELETE, optionally with a body; same arguments as :meth:`post`."""
+        return self._body_request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> dict:
+        """HEAD: the response is read up to the headers and has no body."""
+        return self._body_request("HEAD", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> dict:
+        """OPTIONS; takes the same body arguments as :meth:`post`."""
+        return self._body_request("OPTIONS", url, **kwargs)
+
+    def _body_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: Any = None,
+        data: Any = None,
+        files: Any = None,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = False,
+        allow_clearnet: bool = False,
+        timeout: float = 45.0,
+        max_bytes: int = 8 * 1024 * 1024,
+        max_redirects: int = 5,
+        client_auth_key: str | bytes | None = None,
+    ) -> dict:
         body, content_type = _encode_body(json=json, data=data, files=files)
         merged = dict(headers or {})
         if content_type and not _has_header(merged, "content-type"):
             merged["content-type"] = content_type
         return self.send(
-            "POST",
+            method,
             url,
             body,
             headers=merged,
@@ -141,18 +196,6 @@ class TorPostClient(TorClient):
             max_redirects=max_redirects,
             client_auth_key=client_auth_key,
         )
-
-    def put(self, url: str, **kwargs: Any) -> dict:
-        """PUT convenience wrapper (same body arguments as :meth:`post`)."""
-        body, content_type = _encode_body(
-            json=kwargs.pop("json", None),
-            data=kwargs.pop("data", None),
-            files=kwargs.pop("files", None),
-        )
-        headers = dict(kwargs.pop("headers", None) or {})
-        if content_type and not _has_header(headers, "content-type"):
-            headers["content-type"] = content_type
-        return self.send("PUT", url, body, headers=headers, **kwargs)
 
 
 def _has_header(headers: Mapping[str, str], name: str) -> bool:

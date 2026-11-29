@@ -110,8 +110,9 @@ cache.
 
 `TorClient` only sends `GET`. `TorPostClient` is a subclass of it that reuses
 the consensus, circuit, introduction and rendezvous code unchanged and adds a
-body-carrying request path, so registration, heartbeat, result-report and
-upload endpoints on an onion service work the same way `GET` does.
+body-carrying request path with every HTTP verb, so registration, heartbeat,
+result-report and upload endpoints on an onion service work the same way `GET`
+does.
 
 ```python
 from torv3 import TorPostClient
@@ -154,8 +155,52 @@ client.send("PUT", "http://svc.onion/state", b'{"cursor": 42}',
   `Content-Length`. Redirect targets are re-checked against the clearnet policy.
 - The response mapping, timeouts, `max_bytes`, onion descriptor caching and
   client-authorization handling are the same as `TorClient.request`.
-- `send(method, url, body, ...)` covers methods other than `POST`, and
-  `put(url, ...)` takes the same body arguments as `post`.
+- Every verb takes the same body arguments: `get`, `post`, `put`, `patch`,
+  `delete`, `head`, `options`, plus `send(method, url, body, ...)` for anything
+  else. `HEAD` and the `204`/`304` statuses stop reading at the response
+  headers instead of waiting for a body that never arrives.
+
+### Raw TCP streams
+
+`TorClient.connect` opens a byte stream through a circuit. Clearnet hosts go
+out through an `Exit` relay; `.onion` hosts run the descriptor → introduction →
+rendezvous flow first, exactly as HTTP does. The returned `TorSocket` owns its
+circuit and closes it with the socket.
+
+```python
+from torv3 import TorClient
+
+client = TorClient.create()
+
+with client.connect("example.com", 80, allow_clearnet=True, timeout=45) as sock:
+    sock.sendall(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+    reply = sock.recv_all(limit=4096)
+
+print(reply.split(b"\r\n", 1)[0])   # b'HTTP/1.1 200 OK'
+```
+
+`TorSocket` provides `sendall`, `send`, `recv`, `recv_all(limit=None)`,
+`settimeout`, `close` and context-manager use. `recv` follows `socket`
+semantics: `b""` at end of stream, `TimeoutError` when the timeout expires, and
+`TorStreamError` for a `RELAY_END` failure with the reason named (`connection
+refused`, `connection reset`, `no route`, ...). Onion streams need no
+`allow_clearnet`.
+
+### DNS, and why there is no UDP
+
+Tor relays forward TCP streams and hostname lookups only. The datagram commands
+(16..18) are reserved for prop339 and are not deployed, so UDP cannot be
+tunnelled through a circuit: this package offers no UDP API rather than a fake
+one. Name resolution through an exit relay is supported, which is the usual
+reason an application wants UDP in the first place:
+
+```python
+client.resolve("example.com")                 # ['104.20.23.154', '2606:4700:10::ac42:93f3']
+client.resolve("1.0.0.127.in-addr.arpa")      # reverse lookup
+```
+
+`resolve` returns IPv4 and IPv6 answers and raises `TorError` when the exit
+reports a transient or nontransient resolution failure.
 
 ## What it does
 

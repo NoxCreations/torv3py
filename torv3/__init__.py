@@ -14,10 +14,12 @@ from .errors import (
 )
 from .onion import OnionV3, encode_address, parse_address
 from .post import TorPostClient
+from .stream import TorSocket
 
 __all__ = [
     "TorClient",
     "TorPostClient",
+    "TorSocket",
     "GuardSet",
     "fetch",
     "OnionV3",

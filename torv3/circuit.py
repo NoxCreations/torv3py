@@ -205,11 +205,16 @@ class Circuit:
         self.deliver_window[index] = Commands.CIRCWINDOW_START
         self.received_data[index] = 0
 
+    def allocate_stream_id(self) -> int:
+        """Reserve a stream ID; RELAY_RESOLVE needs one without opening a stream."""
+        stream_id = self.next_stream_id
+        self.next_stream_id += 1
+        return stream_id
+
     def begin_stream(
         self, host: str, port: int, begin_dir: bool = False, timeout: float = 15.0
     ) -> int:
-        stream_id = self.next_stream_id
-        self.next_stream_id += 1
+        stream_id = self.allocate_stream_id()
 
         if begin_dir:
             self.send_relay(Commands.RELAY_BEGIN_DIR, stream_id, b"", len(self.layers) - 1)
