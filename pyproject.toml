@@ -7,7 +7,7 @@ name = "torv3"
 version = "1.0.0"
 description = "Native Tor v3 client: clearnet and onion requests without tor, SOCKS, or a proxy"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = ["cryptography>=44"]
 

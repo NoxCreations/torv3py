@@ -1,4 +1,4 @@
-# torv3 (Python 3.14)
+# torv3 (Python 3.12+)
 
 A native Tor v3 client: it speaks the Tor link, circuit, and hidden-service
 protocols directly. There is **no `tor` process, no SOCKS proxy, and no HTTP
@@ -9,15 +9,24 @@ It fetches normal HTTP/HTTPS URLs through a three-hop exit circuit and v3
 
 ## Requirements
 
-- Python 3.14+
+- Python 3.12+ (tested on 3.12.8)
 - [`cryptography`](https://pypi.org/project/cryptography/) (X25519, Ed25519
   verification, AES-CTR, RSA verification)
 
-Install:
+Install with [uv](https://docs.astral.sh/uv/) (the interpreter is pinned to
+3.12.8 in `.python-version`, so `uv` picks it up automatically):
 
 ```bash
 cd torv3py
-python3.14 -m venv .venv
+uv venv                  # CPython 3.12.8
+uv pip install -e .
+```
+
+Or with a plain venv and pip:
+
+```bash
+cd torv3py
+python3.12 -m venv .venv
 . .venv/bin/activate
 pip install -e .
 ```
@@ -140,7 +149,8 @@ python -m unittest discover -s tests -v
 python tests/live_fetch.py      # network required; onion fetch is slow
 ```
 
-Verified on CPython 3.14.7 with `cryptography` 50.0.2: cold consensus
-bootstrap 3.5 s, cached bootstrap 0.19 s, clearnet `example.com` HTTP 200 in
-3.6 s, redirect-following to HTTPS HTTP 200, and the DuckDuckGo v3 onion
-HTTP 200 (233,638 bytes) in 76.5 s.
+The offline test vectors pass on CPython 3.12.8 with `cryptography` 50.0.2.
+Live measurements below were taken on CPython 3.14.7 with `cryptography` 50.0.2:
+cold consensus bootstrap 3.5 s, cached bootstrap 0.19 s, clearnet `example.com`
+HTTP 200 in 3.6 s, redirect-following to HTTPS HTTP 200, and the DuckDuckGo v3
+onion HTTP 200 (233,638 bytes) in 76.5 s.
