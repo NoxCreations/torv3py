@@ -3,56 +3,81 @@
 from __future__ import annotations
 
 import socket
-import ssl
 import struct
 import time
 
 from .cells import Cell, Commands
 from .certs import verify_link_certs
 from .errors import TorConnectionError, TorProtocolError
+from .transport import SocketStream, TLSStream
 
 
 class LinkSession:
-    """A TLS connection speaking the Tor link protocol."""
+    """A TLS connection speaking the Tor link protocol.
 
-    def __init__(self, sock: ssl.SSLSocket, address: str, port: int) -> None:
-        self.sock = sock
+    The underlying byte stream may be a plain TCP socket (``connect``), a
+    circuit stream, or an embedded pluggable transport such as Snowflake
+    (``from_stream``); the link protocol is identical in every case.
+    """
+
+    def __init__(self, stream, address: str, port: int) -> None:
+        self.stream = stream
         self.peer_address = address
         self.peer_port = port
         self.link_version = 0
         self.circ_id_width = 2
+        self.timeout = 15.0
+        self._buffer = bytearray()
 
     @classmethod
     def connect(cls, address: str, port: int, timeout: float = 15.0) -> "LinkSession":
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        context.options |= ssl.OP_NO_COMPRESSION
         try:
             raw = socket.create_connection((address, port), timeout=timeout)
-            sock = context.wrap_socket(raw, server_hostname=None)
-        except (OSError, ssl.SSLError) as exc:
+        except OSError as exc:
             raise TorConnectionError(
                 f"Unable to open TLS connection to {address}:{port} ({exc})"
             ) from exc
+        return cls.from_stream(SocketStream(raw), address, port, timeout)
 
-        sock.settimeout(timeout)
-        return cls(sock, address, port)
+    @classmethod
+    def from_stream(
+        cls, stream, address: str, port: int, timeout: float = 15.0
+    ) -> "LinkSession":
+        """TLS-wrap an arbitrary byte stream and return a link session."""
+        try:
+            tls = TLSStream(stream, address, verify=False, timeout=timeout)
+        except BaseException:
+            stream.close()
+            raise
+        session = cls(tls, address, port)
+        session.timeout = timeout
+        return session
 
     def recv_exact(self, n: int) -> bytes:
         chunks: list[bytes] = []
         remaining = n
         while remaining:
-            chunk = self.sock.recv(remaining)
-            if not chunk:
+            if self._buffer:
+                take = bytes(self._buffer[:remaining])
+                del self._buffer[: len(take)]
+                chunks.append(take)
+                remaining -= len(take)
+                continue
+            data = self.stream.read_available(self.timeout)
+            if data is None:
+                raise TimeoutError("Timed out reading cell data")
+            if not data:
                 raise TorConnectionError("Connection closed while reading cell data")
-            chunks.append(chunk)
-            remaining -= len(chunk)
+            if len(data) > remaining:
+                self._buffer += data[remaining:]
+                data = data[:remaining]
+            chunks.append(data)
+            remaining -= len(data)
         return b"".join(chunks)
 
     def send_raw(self, data: bytes) -> None:
         try:
-            self.sock.sendall(data)
+            self.stream.write(data)
         except OSError as exc:
             raise TorConnectionError(f"Failed to write to relay connection: {exc}") from exc
 
@@ -60,7 +85,7 @@ class LinkSession:
         self.send_raw(cell.encode(self.circ_id_width))
 
     def read_cell(self, timeout: float = 15.0) -> Cell:
-        self.sock.settimeout(max(0.1, timeout))
+        self.timeout = max(0.1, timeout)
         return Cell.read(self, self.circ_id_width)
 
     def negotiate(
@@ -136,6 +161,6 @@ class LinkSession:
 
     def close(self) -> None:
         try:
-            self.sock.close()
+            self.stream.close()
         except OSError:
             pass
