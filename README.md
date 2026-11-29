@@ -106,6 +106,57 @@ Returns:
 `fetch(url, ...)` is a one-shot wrapper that creates a client with the default
 cache.
 
+### POST, uploads and other methods
+
+`TorClient` only sends `GET`. `TorPostClient` is a subclass of it that reuses
+the consensus, circuit, introduction and rendezvous code unchanged and adds a
+body-carrying request path, so registration, heartbeat, result-report and
+upload endpoints on an onion service work the same way `GET` does.
+
+```python
+from torv3 import TorPostClient
+
+client = TorPostClient.create()
+
+# Registration / heartbeat / results: a JSON body.
+client.post("http://svc.onion/register", json={"node": "n1", "key": "..."}, timeout=90)
+client.post("http://svc.onion/heartbeat", json={"node": "n1", "ts": 1700000000}, timeout=90)
+client.post("http://svc.onion/results", json={"job": 7, "ok": True}, timeout=90)
+
+# Uploads: multipart, optionally with plain form fields.
+with open("results.bin", "rb") as handle:
+    client.post(
+        "http://svc.onion/upload",
+        data={"job": "7"},
+        files={"dump": ("results.bin", handle, "application/octet-stream")},
+        timeout=120,
+    )
+
+# Form-encoded, raw bytes, or any method with a body.
+client.post("http://svc.onion/login", data={"user": "u", "pass": "p"})
+client.send("PUT", "http://svc.onion/state", b'{"cursor": 42}',
+            headers={"Content-Type": "application/json"})
+```
+
+`post(url, *, json=None, data=None, files=None, headers=None, follow_redirects=False, allow_clearnet=False, timeout=45.0, max_bytes=8*1024*1024, max_redirects=5, client_auth_key=None)`
+
+- `json=` is sent as `application/json`; `data=` as bytes/str unchanged, or
+  form-encoded when it is a mapping or a sequence of pairs; `files=` as
+  `multipart/form-data` (values may be `bytes`, `(filename, data)`,
+  `(filename, data, content_type)` or an open file object). `json=` cannot be
+  combined with the other two.
+- `headers=` are merged case-insensitively over the defaults, so a custom
+  `Content-Type` or `Authorization` replaces the built-in one instead of
+  duplicating it. `Content-Length` is set from the body (0 for an empty
+  `POST`/`PUT`/`PATCH`), and CR/LF in a path or header value raises `TorError`.
+- `follow_redirects=True` re-sends the body on `307`/`308` and switches to a
+  bodyless `GET` on `301`/`302`/`303`, dropping `Content-Type`/
+  `Content-Length`. Redirect targets are re-checked against the clearnet policy.
+- The response mapping, timeouts, `max_bytes`, onion descriptor caching and
+  client-authorization handling are the same as `TorClient.request`.
+- `send(method, url, body, ...)` covers methods other than `POST`, and
+  `put(url, ...)` takes the same body arguments as `post`.
+
 ## What it does
 
 1. Downloads the microdescriptor consensus from the directory authorities,

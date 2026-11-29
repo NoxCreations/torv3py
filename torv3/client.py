@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import struct
 import time
@@ -27,6 +28,61 @@ from .errors import (
 from .link import LinkSession
 from .onion import OnionV3, encode_lspecs
 from .transport import CircuitStream, TLSStream
+
+
+DEFAULT_HEADERS: dict[str, str] = {
+    "user-agent": "torv3-python/1.0",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-encoding": "identity",
+    "connection": "close",
+}
+
+# Methods that carry a body even when it is empty (Content-Length: 0).
+BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def build_http_request(
+    method: str,
+    path: str,
+    authority: str,
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> bytes:
+    """Serialize one HTTP/1.0 request, optionally with a body.
+
+    ``TorClient`` only ever calls this with ``method="GET"``; subclasses that
+    send bodies (see :mod:`torv3.post`) reuse it through the same circuit
+    pipeline, so the circuit code stays identical for every method.
+    """
+    method = method.upper()
+    if not _TOKEN.fullmatch(method):
+        raise TorError(f"Invalid HTTP method: {method!r}")
+    if "\r" in path or "\n" in path:
+        raise TorError("Invalid control characters in URL path")
+
+    merged: dict[str, str] = {"host": authority}
+    merged.update(DEFAULT_HEADERS)
+    for name, value in (headers or {}).items():
+        name = str(name).strip().lower()
+        if not _TOKEN.fullmatch(name):
+            raise TorError(f"Invalid HTTP header name: {name!r}")
+        value = str(value).strip()
+        if "\r" in value or "\n" in value:
+            raise TorError(f"Invalid control characters in HTTP header {name!r}")
+        merged[name] = value
+
+    if "content-length" not in merged and (body or method in BODY_METHODS):
+        merged["content-length"] = str(len(body))
+
+    lines = [f"{method} {path} HTTP/1.0"]
+    lines.extend(f"{name}: {value}" for name, value in merged.items())
+    head = "\r\n".join(lines) + "\r\n\r\n"
+    try:
+        return head.encode("latin-1") + body
+    except UnicodeEncodeError as exc:
+        raise TorError("HTTP request contains characters outside Latin-1") from exc
 
 
 class GuardSet:
@@ -303,6 +359,9 @@ class TorClient:
         timeout: float,
         max_bytes: int,
         client_auth_key: str | bytes | None,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         parts = urlsplit(url)
         if not parts.hostname:
@@ -330,12 +389,23 @@ class TorClient:
                 tls=scheme == "https",
                 client_auth_key=client_auth_key,
                 max_bytes=max_bytes,
+                method=method,
+                body=body,
+                headers=headers,
             )
 
         if not allow_clearnet:
             raise TorError(f"Clearnet access is disabled: {host}")
         return self._request_clearnet(
-            host, port, path, timeout=timeout, tls=scheme == "https", max_bytes=max_bytes
+            host,
+            port,
+            path,
+            timeout=timeout,
+            tls=scheme == "https",
+            max_bytes=max_bytes,
+            method=method,
+            body=body,
+            headers=headers,
         )
 
     def _request_clearnet(
@@ -347,6 +417,9 @@ class TorClient:
         timeout: float,
         tls: bool,
         max_bytes: int,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         if not self.relays:
             self.bootstrap()
@@ -355,7 +428,17 @@ class TorClient:
         try:
             stream_id = circuit.begin_stream(host, port, timeout=timeout)
             response = self._http_exchange(
-                circuit, stream_id, host, port, path, timeout, max_bytes, tls
+                circuit,
+                stream_id,
+                host,
+                port,
+                path,
+                timeout,
+                max_bytes,
+                tls,
+                method=method,
+                body=body,
+                headers=headers,
             )
             default_port = 443 if tls else 80
             response["url"] = (
@@ -377,6 +460,9 @@ class TorClient:
         tls: bool,
         client_auth_key: str | bytes | None,
         max_bytes: int,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         if not self.relays:
             self.bootstrap()
@@ -475,6 +561,9 @@ class TorClient:
                 timeout,
                 max_bytes,
                 tls,
+                method=method,
+                body=body,
+                headers=headers,
             )
             default_port = 443 if tls else 80
             response["url"] = (
@@ -628,17 +717,16 @@ class TorClient:
         timeout: float,
         max_bytes: int,
         tls: bool,
+        *,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         default_port = 443 if tls else 80
         authority = host + ("" if port == default_port else f":{port}")
-        request = (
-            f"GET {path} HTTP/1.0\r\n"
-            f"Host: {authority}\r\n"
-            "User-Agent: torv3-python/1.0\r\n"
-            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-            "Accept-Encoding: identity\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode()
+        request = build_http_request(
+            method, path, authority, body=body, headers=headers
+        )
 
         stream = CircuitStream(circuit, stream_id)
         tls_stream: TLSStream | None = None
