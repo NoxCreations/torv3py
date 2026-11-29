@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import ipaddress
+import random
 import secrets
 import struct
+import threading
 import time
 
 from .cells import Cell, Commands, RelayCell
 from .crypto import (
     AESCTR,
+    kdf_tor,
     ntor_client_keys,
     ntor_onion_skin,
     x25519_generate,
@@ -19,6 +23,17 @@ from .crypto import (
 from .directory import RelayInfo
 from .errors import TorError, TorProtocolError, TorStreamError
 from .link import LinkSession
+
+
+def _locked(method):
+    """Serialize cell I/O so several threads can safely share one circuit."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._io_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def format_addr_port(host: str, port: int) -> str:
@@ -119,6 +134,17 @@ class Circuit:
         self.stream_package_window: dict[int, int] = {}
         self.sent_stream_digests: dict[int, list[bytes]] = {}
         self.closed = False
+        # Link-level padding (tor-spec §7.2: VPADDING cells are ignored by
+        # the recipient), sent while the client is waiting on the circuit.
+        self.padding = False
+        self.padding_range = (1.5, 9.5)
+        self.next_padding = 0.0
+        self.last_padding = time.monotonic()
+        # Several threads may share one circuit (see TorClient.fetch_many):
+        # cells carry stream IDs, so serializing cell I/O keeps the per-stream
+        # queues and windows consistent.  A read can hold this while it waits
+        # for that stream's next cell, so work on one circuit is serialized.
+        self._io_lock = threading.RLock()
 
     @classmethod
     def create(
@@ -155,6 +181,39 @@ class Circuit:
             auth,
         )
         circuit.layers.append(CircuitLayer(keys["df"], keys["db"], keys["kf"], keys["kb"]))
+        circuit.hops.append(first_hop)
+        circuit._init_windows()
+        return circuit
+
+    @classmethod
+    def create_fast(
+        cls,
+        link: LinkSession,
+        first_hop: RelayInfo,
+        circuit_id: int | None = None,
+        timeout: float = 20.0,
+    ) -> "Circuit":
+        """Create a one-hop circuit with CREATE_FAST/CREATED_FAST.
+
+        No relay onion key is needed, so this bootstraps a directory circuit to
+        a bridge before its descriptor (and ntor key) is known.
+        """
+        circuit = cls(link, circuit_id if circuit_id is not None else random_circuit_id())
+        nonce = secrets.token_bytes(20)
+        link.send_cell(Cell.fixed(circuit.circuit_id, Commands.CREATE_FAST, nonce))
+
+        cell = circuit._read_circuit_cell(Commands.CREATED_FAST, timeout)
+        if len(cell.payload) < 40:
+            raise TorProtocolError("Malformed CREATED_FAST payload")
+        server_nonce = cell.payload[:20]
+        proof = cell.payload[20:40]
+        keys = kdf_tor(nonce + server_nonce)
+        if not hmac.compare_digest(keys["kh"], proof):
+            raise TorProtocolError("CREATE_FAST handshake proof does not match")
+
+        circuit.layers.append(
+            CircuitLayer(keys["df"], keys["db"], keys["kf"], keys["kb"])
+        )
         circuit.hops.append(first_hop)
         circuit._init_windows()
         return circuit
@@ -225,6 +284,35 @@ class Circuit:
         self.deliver_window[index] = Commands.CIRCWINDOW_START
         self.received_data[index] = 0
 
+    def enable_padding(self, interval: tuple[float, float] = (1.5, 9.5)) -> None:
+        """Send VPADDING cells while waiting, to blur idle-circuit timing."""
+        self.padding = True
+        self.padding_range = interval
+        self.last_padding = time.monotonic()
+        self.next_padding = random.uniform(*interval)
+
+    def pad(self, size: int | None = None) -> None:
+        """Send one VPADDING cell with random contents."""
+        if self.closed:
+            raise TorError("Circuit is closed")
+        length = size if size is not None else random.randint(1, Commands.PAYLOAD_LEN - 1)
+        body = secrets.token_bytes(length)
+        self.link.send_cell(Cell.variable(self.circuit_id, Commands.VPADDING, body))
+
+    def _maybe_pad(self) -> None:
+        if not self.padding or self.closed:
+            return
+        now = time.monotonic()
+        if now - self.last_padding < self.next_padding:
+            return
+        try:
+            self.pad()
+        except TorError:
+            self.padding = False
+            return
+        self.last_padding = now
+        self.next_padding = random.uniform(*self.padding_range)
+
     def allocate_stream_id(self) -> int:
         """Reserve a stream ID; RELAY_RESOLVE needs one without opening a stream."""
         stream_id = self.next_stream_id
@@ -261,8 +349,14 @@ class Circuit:
                     data[0] if data else 0,
                 )
 
-        raise TorStreamError(f"Timed out waiting for RELAY_CONNECTED from {host}:{port}")
+        from .stream import REASON_TIMEOUT  # local import: stream imports this module
 
+        raise TorStreamError(
+            f"Timed out waiting for RELAY_CONNECTED from {host}:{port}",
+            REASON_TIMEOUT,
+        )
+
+    @_locked
     def send_data(self, stream_id: int, data: bytes) -> None:
         offset = 0
         while offset < len(data):
@@ -302,6 +396,7 @@ class Circuit:
             if relay is not None:
                 self._dispatch(relay)
 
+    @_locked
     def next_stream_event(
         self, stream_id: int, timeout: float = 15.0
     ) -> tuple[int, bytes] | None:
@@ -337,6 +432,7 @@ class Circuit:
             return b""
         return data
 
+    @_locked
     def close_stream(self, stream_id: int) -> None:
         if stream_id in self.connected:
             try:
@@ -353,6 +449,7 @@ class Circuit:
         ):
             mapping.pop(stream_id, None)
 
+    @_locked
     def send_relay(
         self,
         command: int,
@@ -393,12 +490,15 @@ class Circuit:
             self._dispatch(relay)
         raise TorError(f"Timed out waiting for relay command {expected_command}")
 
+    @_locked
     def receive_relay_cell(self, timeout: float = 15.0) -> tuple[int, int, bytes, int] | None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            self._maybe_pad()
             try:
                 cell = self.link.read_cell(max(0.1, deadline - time.monotonic()))
             except TimeoutError:
+                self._maybe_pad()
                 return None
             except TorError:
                 if time.monotonic() >= deadline:

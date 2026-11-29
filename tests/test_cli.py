@@ -44,18 +44,29 @@ class FakeClient:
     sockets: list[FakeSocket] = []
     resolve_answers: dict[str, list[str]] = {}
     resolve_errors: dict[str, Exception] = {}
+    timings: dict[str, float] = {}
+    retry_notes: list[dict] = []
+    pool = None
 
-    def __init__(self, cache_file=None) -> None:
+    def __init__(self, cache_file=None, **options) -> None:  # noqa: ANN003
         self.cache_file = cache_file
+        self.options = options
         self.calls: list[dict] = []
         self.connects: list[dict] = []
         self.resolutions: list[dict] = []
+        self.downloads: list[dict] = []
+        self.timings = dict(type(self).timings)
+        self.retry_notes: list[dict] = list(type(self).retry_notes)
+        self.closed = False
 
     @classmethod
-    def create(cls, cache_file=None):
-        instance = cls(cache_file)
+    def create(cls, cache_file=None, **options):  # noqa: ANN003
+        instance = cls(cache_file, **options)
         cls.instances.append(instance)
         return instance
+
+    def close(self) -> None:
+        self.closed = True
 
     def request_body(self, method, url, **kwargs):  # noqa: ANN001, ANN003
         self.calls.append({"method": method, "url": url, **kwargs})
@@ -69,7 +80,15 @@ class FakeClient:
         }
 
     def request(self, url, *args, **kwargs):  # pragma: no cover
-        raise AssertionError("the CLI must go through request_body")
+        raise AssertionError("the CLI must go through request_body or download")
+
+    def download(self, url, path, **kwargs):  # noqa: ANN001, ANN003
+        self.downloads.append({"url": url, "path": path, **kwargs})
+        if FakeClient.fail_with is not None:
+            raise FakeClient.fail_with
+        with open(path, "wb") as handle:
+            handle.write(b"hello body")
+        return {"path": path, "bytes": 10, "status": 200, "url": url}
 
     def connect(self, host, port, **kwargs):  # noqa: ANN001, ANN003
         self.connects.append({"host": host, "port": port, **kwargs})
@@ -107,6 +126,8 @@ class CliHarness(unittest.TestCase):
         FakeClient.sockets = []
         FakeClient.resolve_answers = {"example.com": ["1.2.3.4", "2001:db8::1"]}
         FakeClient.resolve_errors = {}
+        FakeClient.timings = {}
+        FakeClient.retry_notes = []
         patcher = mock.patch.object(cli, "TorHTTPClient", FakeClient)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -162,6 +183,28 @@ class CliTests(CliHarness):
             self.assertEqual(out, b"")
             with open(path, "rb") as handle:
                 self.assertEqual(handle.read(), b"hello body")
+            download = FakeClient.instances[0].downloads[0]
+            self.assertEqual(download["path"], path)
+            self.assertFalse(download["resume"])
+
+    def test_output_streams_with_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "body.bin")
+            code, _, _ = self.run_cli(["http://a.onion/x", "-o", path, "--resume"])
+            self.assertEqual(code, 0)
+            self.assertTrue(FakeClient.instances[0].downloads[0]["resume"])
+
+    def test_resume_requires_output(self) -> None:
+        code, _, err = self.run_cli(["http://a.onion/x", "--resume"])
+        self.assertEqual(code, 2)
+        self.assertIn("--resume requires --output", err)
+
+    def test_resume_rejects_non_get(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "body.bin")
+            code, _, err = self.run_cli(["-X", "POST", "http://a.onion/x", "-o", path, "--resume"])
+            self.assertEqual(code, 2)
+            self.assertIn("only applies to GET", err)
 
     def test_flags_are_forwarded(self) -> None:
         code, _, _ = self.run_cli(
@@ -472,7 +515,7 @@ class TcpCliTests(CliHarness):
 
     def test_tcp_stream_error_keeps_partial_data(self) -> None:
         FakeClient.socket_chunks = [b"first"]
-        FakeClient.socket_error = TorStreamError("connection reset", 11)
+        FakeClient.socket_error = TorStreamError("connection reset", 12)
         code, out, err = self.run_cli(["--tcp", "a.onion:80"])
         self.assertEqual(code, 1)
         self.assertEqual(out, b"first")
@@ -482,7 +525,7 @@ class TcpCliTests(CliHarness):
         # Exit relays commonly end a stream with REASON_TIMEOUT once the peer is
         # gone; that must not turn a complete transfer into a failure.
         FakeClient.socket_chunks = [b"complete reply"]
-        FakeClient.socket_error = TorStreamError("timeout", 6)
+        FakeClient.socket_error = TorStreamError("timeout", 7)
         code, out, err = self.run_cli(["--tcp", "a.onion:80"])
         self.assertEqual(code, 0)
         self.assertEqual(out, b"complete reply")
@@ -494,6 +537,117 @@ class TcpCliTests(CliHarness):
         self.assertEqual(code, 0)
         self.assertEqual(out, b"0123")
         self.assertEqual(FakeClient.sockets[0].chunks, [b"trailing"])
+
+
+class CommandTests(CliHarness):
+    """Version, verbosity, isolation and the SOCKS mode."""
+
+    def test_version_flag(self) -> None:
+        # argparse writes the version itself, so capture real stdout.
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("torv3 1.0.0", buffer.getvalue())
+
+    def test_verbose_prints_phase_timings(self) -> None:
+        FakeClient.timings = {"bootstrap": 0.5, "circuit": 2.25}
+        code, _, err = self.run_cli(["-v", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertIn("bootstrap: 0.50s", err)
+        self.assertIn("circuit: 2.25s", err)
+
+    def test_verbose_is_off_by_default(self) -> None:
+        FakeClient.timings = {"bootstrap": 0.5}
+        code, _, err = self.run_cli(["http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("bootstrap:", err)
+
+    def test_isolation_key_is_forwarded(self) -> None:
+        code, _, _ = self.run_cli(["--isolation", "job-1", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.last_call["isolation_key"], "job-1")
+
+    def test_tcp_isolation_key_is_forwarded(self) -> None:
+        code, _, _ = self.run_cli(["--tcp", "a.onion:80", "--isolation", "job-2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(FakeClient.instances[0].connects[0]["isolation_key"], "job-2")
+
+    def test_no_reuse_disables_the_pool(self) -> None:
+        code, _, _ = self.run_cli(["--no-reuse", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertIs(FakeClient.instances[0].options.get("reuse_circuits"), False)
+
+    def test_padding_flag_reaches_the_client(self) -> None:
+        code, _, _ = self.run_cli(["--padding", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertIs(FakeClient.instances[0].options.get("padding"), True)
+
+    def test_exit_attempts_flag_reaches_the_client(self) -> None:
+        code, _, _ = self.run_cli(["--exit-attempts", "5", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        self.assertEqual(FakeClient.instances[0].options.get("exit_attempts"), 5)
+
+    def test_verbose_reports_exit_retries(self) -> None:
+        FakeClient.retry_notes = [
+            {
+                "host": "example.com",
+                "port": 80,
+                "attempt": 1,
+                "exit": "slowexit",
+                "reason": "timeout",
+            }
+        ]
+        code, _, err = self.run_cli(["-v", "http://example.com/x", "--allow-clearnet"])
+        self.assertEqual(code, 0)
+        self.assertIn("exit slowexit failed (timeout)", err)
+        self.assertIn("attempt 1", err)
+
+    def test_socks_mode_announces_and_stops(self) -> None:
+        FakeSocks.instances = []
+        with mock.patch.object(cli, "Socks5Server", FakeSocks):
+            code, _, err = self.run_cli(["--socks-port", "0", "--allow-clearnet"])
+        self.assertEqual(code, 0)
+        self.assertIn("SOCKS5 listening on 127.0.0.1:9050", err)
+        instance = FakeSocks.instances[0]
+        self.assertTrue(instance.stopped)
+        self.assertTrue(instance.options["allow_clearnet"])
+        self.assertTrue(FakeClient.instances[0].closed)
+
+    def test_socks_port_rejects_a_url(self) -> None:
+        code, _, err = self.run_cli(["--socks-port", "9050", "http://a.onion/x"])
+        self.assertEqual(code, 2)
+        self.assertIn("--socks-port", err)
+
+    def test_socks_port_rejects_body_flags(self) -> None:
+        code, _, err = self.run_cli(["--socks-port", "9050", "-d", "x"])
+        self.assertEqual(code, 2)
+        self.assertIn("only applies to HTTP requests", err)
+
+    def test_socks_port_range_is_validated(self) -> None:
+        code, _, err = self.run_cli(["--socks-port", "70000"])
+        self.assertEqual(code, 2)
+        self.assertIn("--socks-port", err)
+
+
+class FakeSocks:
+    instances: list["FakeSocks"] = []
+
+    def __init__(self, client, **kwargs) -> None:  # noqa: ANN001, ANN003
+        self.client = client
+        self.options = kwargs
+        self.stopped = False
+        FakeSocks.instances.append(self)
+
+    def start(self) -> None:
+        self.options["on_listen"]("127.0.0.1", 9050)
+
+    def serve_forever(self) -> None:
+        raise KeyboardInterrupt
+
+    def stop(self) -> None:
+        self.stopped = True
 
 
 if __name__ == "__main__":
