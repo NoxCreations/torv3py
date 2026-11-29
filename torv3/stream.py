@@ -13,29 +13,31 @@ from __future__ import annotations
 import socket
 import time
 
-from .circuit import Circuit
+from .circuit import Circuit, format_addr_port
 from .errors import TorError, TorStreamError
 
-# RELAY_END reason codes (tor-spec §6.3).
+# RELAY_END reason codes (tor-spec §6.3, closing-streams).
 REASON_MISC = 1
 REASON_RESOLVEFAILED = 2
 REASON_CONNECTREFUSED = 3
-REASON_IDENTITY = 4
-REASON_DONE = 5
-REASON_TIMEOUT = 6
-REASON_NOROUTE = 7
-REASON_HIBERNATING = 8
-REASON_INTERNAL = 9
-REASON_RESOURCELIMIT = 10
-REASON_CONNRESET = 11
-REASON_TORPROTOCOL = 12
-REASON_NOTDIRECTORY = 13
+REASON_EXITPOLICY = 4
+REASON_DESTROY = 5
+REASON_DONE = 6
+REASON_TIMEOUT = 7
+REASON_NOROUTE = 8
+REASON_HIBERNATING = 9
+REASON_INTERNAL = 10
+REASON_RESOURCELIMIT = 11
+REASON_CONNRESET = 12
+REASON_TORPROTOCOL = 13
+REASON_NOTDIRECTORY = 14
 
 REASON_NAMES = {
     REASON_MISC: "misc",
     REASON_RESOLVEFAILED: "resolve failed",
     REASON_CONNECTREFUSED: "connection refused",
-    REASON_IDENTITY: "identity mismatch",
+    REASON_EXITPOLICY: "exit policy refused the target",
+    REASON_DESTROY: "circuit destroyed",
     REASON_DONE: "done",
     REASON_TIMEOUT: "timeout",
     REASON_NOROUTE: "no route",
@@ -46,6 +48,27 @@ REASON_NAMES = {
     REASON_TORPROTOCOL: "protocol error",
     REASON_NOTDIRECTORY: "not a directory",
 }
+
+# Reasons where another exit may still succeed.  RESOLVEFAILED, EXITPOLICY,
+# NOTDIRECTORY and TORPROTOCOL are answers about the target or the relay itself
+# and would only waste a circuit on retry.
+RETRYABLE_REASONS = frozenset(
+    {
+        REASON_MISC,
+        REASON_CONNECTREFUSED,
+        REASON_TIMEOUT,
+        REASON_NOROUTE,
+        REASON_HIBERNATING,
+        REASON_INTERNAL,
+        REASON_RESOURCELIMIT,
+        REASON_CONNRESET,
+    }
+)
+
+
+def is_retryable(reason: int | None) -> bool:
+    """Whether a RELAY_END reason is worth retrying on a different exit."""
+    return reason in RETRYABLE_REASONS
 
 # RELAY_RESOLVED answer types (tor-spec §6.4).
 ANSWER_HOSTNAME = 0x00
@@ -75,12 +98,14 @@ class TorSocket:
         host: str,
         port: int,
         timeout: float | None = None,
+        on_close=None,
     ) -> None:
         self.circuit = circuit
         self.stream_id = stream_id
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.on_close = on_close
         self.closed = False
 
     def __enter__(self) -> "TorSocket":
@@ -95,7 +120,7 @@ class TorSocket:
 
     @property
     def endpoint(self) -> str:
-        return f"{self.host}:{self.port}"
+        return format_addr_port(self.host, self.port)
 
     def settimeout(self, timeout: float | None) -> None:
         self.timeout = timeout
@@ -150,9 +175,9 @@ class TorSocket:
             try:
                 chunk = self.recv()
             except TorStreamError as exc:
-                # Exits habitually close a finished stream with REASON_TIMEOUT
-                # ("timeout") instead of REASON_DONE once the peer is gone, so
-                # after the first byte that is a normal end of file.  Before any
+                # Exits sometimes report a timeout (rather than DONE) when a
+                # peer that already sent its data keeps the connection open.
+                # After the first byte that is a clean end of file; before any
                 # data it still means the stream itself timed out.
                 if exc.reason == REASON_TIMEOUT and chunks:
                     return b"".join(chunks)
@@ -172,7 +197,12 @@ class TorSocket:
             self.circuit.close_stream(self.stream_id)
         except TorError:
             pass
-        self.circuit.close()
+        # A pooled socket must not destroy the circuit it borrowed; the client
+        # hands it back instead so the next stream can reuse it.
+        if self.on_close is not None:
+            self.on_close()
+        else:
+            self.circuit.close()
 
 
 def parse_resolve_response(payload: bytes) -> list[str]:

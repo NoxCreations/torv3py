@@ -10,15 +10,24 @@ import random
 import re
 import secrets
 import struct
+import threading
 import time
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from urllib.parse import urljoin, urlsplit
 
+from .bridges import BridgeLine, bridge_stream, normalize_bridges
 from .cells import Commands
 from .circuit import Circuit
+from .decoding import CookieJar as CookieJar
+from .decoding import CookieJar, accepted_encodings, decode_content, decode_text
 from .directory import (
     DirectoryFetcher,
     RelayInfo,
+    http_get,
     parse_http_response,
+    verify_server_descriptor,
 )
 from .errors import (
     TorDirectoryError,
@@ -28,7 +37,14 @@ from .errors import (
 )
 from .link import LinkSession
 from .onion import OnionV3, encode_lspecs
-from .stream import TorSocket, parse_resolve_response
+from .pool import Channel, CircuitPool
+from .streaming import StreamedResponse
+from .stream import (
+    TorSocket,
+    describe_reason,
+    is_retryable,
+    parse_resolve_response,
+)
 from .transport import CircuitStream, TLSStream
 
 
@@ -51,6 +67,7 @@ def build_http_request(
     *,
     body: bytes = b"",
     headers: dict[str, str] | None = None,
+    keep_alive: bool = False,
 ) -> bytes:
     """Serialize one HTTP/1.0 request, optionally with a body.
 
@@ -66,6 +83,8 @@ def build_http_request(
 
     merged: dict[str, str] = {"host": authority}
     merged.update(DEFAULT_HEADERS)
+    if keep_alive:
+        merged["connection"] = "keep-alive"
     for name, value in (headers or {}).items():
         name = str(name).strip().lower()
         if not _TOKEN.fullmatch(name):
@@ -78,7 +97,7 @@ def build_http_request(
     if "content-length" not in merged and (body or method in BODY_METHODS):
         merged["content-length"] = str(len(body))
 
-    lines = [f"{method} {path} HTTP/1.0"]
+    lines = [f"{method} {path} {'HTTP/1.1' if keep_alive else 'HTTP/1.0'}"]
     lines.extend(f"{name}: {value}" for name, value in merged.items())
     head = "\r\n".join(lines) + "\r\n\r\n"
     try:
@@ -105,6 +124,69 @@ def format_url(scheme: str, host: str, port: int, default_port: int, path: str) 
     display = f"[{host}]" if _is_ipv6_literal(host) else host
     suffix = "" if port == default_port else f":{port}"
     return f"{scheme}://{display}{suffix}{path}"
+
+
+class HTTPConnection:
+    """One HTTP stream, reusable when the server keeps the connection open.
+
+    The stream lives on a pooled circuit, so reusing it skips both the circuit
+    build and the ``RELAY_BEGIN`` round trip.
+    """
+
+    def __init__(
+        self,
+        channel: Channel,
+        stream_id: int,
+        host: str,
+        port: int,
+        tls: bool,
+        timeout: float,
+    ) -> None:
+        self.channel = channel
+        self.circuit = channel.circuit
+        self.stream_id = stream_id
+        self.host = host
+        self.port = port
+        self.tls = tls
+        self.timeout = timeout
+        self.tls_stream: TLSStream | None = None
+        self.closed = False
+        self.reused = False
+        self.cache_key = ""
+
+    def write(self, data: bytes) -> None:
+        if self.closed:
+            raise TorStreamError("HTTP connection is closed")
+        if self.tls:
+            if self.tls_stream is None:
+                self.tls_stream = TLSStream(
+                    CircuitStream(self.circuit, self.stream_id),
+                    self.host,
+                    verify=not self.host.endswith(".onion"),
+                    timeout=self.timeout,
+                )
+            self.tls_stream.write(data)
+        else:
+            self.circuit.send_data(self.stream_id, data)
+
+    def read(self, timeout: float) -> bytes:
+        if self.tls_stream is not None:
+            return self.tls_stream.read(timeout)
+        return self.circuit.read_stream_data(self.stream_id, timeout)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.tls_stream is not None:
+            try:
+                self.tls_stream.close()
+            except TorError:
+                pass
+        try:
+            self.circuit.close_stream(self.stream_id)
+        except TorError:
+            pass
 
 
 class GuardSet:
@@ -201,8 +283,25 @@ def _default_cache_file() -> str:
 class TorClient:
     """A native Tor client with no tor process, SOCKS, or HTTP proxy."""
 
-    def __init__(self, cache_file: str | None, guard_file: str | None = None) -> None:
-        self.directory = DirectoryFetcher(cache_file)
+    def __init__(
+        self,
+        cache_file: str | None,
+        guard_file: str | None = None,
+        *,
+        reuse_circuits: bool = True,
+        circuit_idle_timeout: float = 120.0,
+        circuit_max_age: float = 600.0,
+        padding: bool = False,
+        exit_attempts: int = 3,
+        use_cookies: bool = True,
+        cookies: CookieJar | None = None,
+        bridges=None,
+    ) -> None:
+        self.bridges = normalize_bridges(bridges)
+        self._bridge_relays: dict[str, tuple[RelayInfo, BridgeLine]] = {}
+        self._bridge_lock = threading.RLock()
+        self.bridge_notes: list[str] = []
+        self.directory = DirectoryFetcher(cache_file, fetcher=self._fetch_directory)
         if guard_file is None and cache_file:
             guard_file = os.path.join(os.path.dirname(os.path.abspath(cache_file)), "guards.json")
         self.guards = GuardSet(guard_file)
@@ -215,12 +314,304 @@ class TorClient:
         self.path_length = 3
         self.descriptor_revisions: dict[bytes, int] = {}
         self._hsdir_identities_loaded = False
+        self.pool = (
+            CircuitPool(idle_timeout=circuit_idle_timeout, max_age=circuit_max_age)
+            if reuse_circuits
+            else None
+        )
+        self.keep_alive = reuse_circuits
+        self.padding = padding
+        self.exit_attempts = max(1, int(exit_attempts))
+        self.retry_notes: list[dict] = []
+        self.timings: dict[str, float] = {}
+        self.use_cookies = use_cookies
+        self.cookies = cookies if cookies is not None else CookieJar()
+        self._http_lock = threading.RLock()
+        self._http_cache: dict[str, HTTPConnection] = {}
 
     @classmethod
-    def create(cls, cache_file: str | None = None, guard_file: str | None = None) -> "TorClient":
-        return cls(cache_file if cache_file is not None else _default_cache_file(), guard_file)
+    def create(
+        cls,
+        cache_file: str | None = None,
+        guard_file: str | None = None,
+        *,
+        reuse_circuits: bool = True,
+        padding: bool = False,
+        exit_attempts: int = 3,
+        use_cookies: bool = True,
+        cookies: CookieJar | None = None,
+        bridges=None,
+    ) -> "TorClient":
+        return cls(
+            cache_file if cache_file is not None else _default_cache_file(),
+            guard_file,
+            reuse_circuits=reuse_circuits,
+            padding=padding,
+            exit_attempts=exit_attempts,
+            use_cookies=use_cookies,
+            cookies=cookies,
+            bridges=bridges,
+        )
+
+    def close(self) -> None:
+        """Close cached HTTP streams and every pooled circuit."""
+        for connection in self._http_cache.values():
+            connection.close()
+        self._http_cache.clear()
+        if self.pool is not None:
+            self.pool.close()
+
+    @contextmanager
+    def _phase(self, name: str):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.timings[name] = self.timings.get(name, 0.0) + (
+                time.monotonic() - started
+            )
+
+    def _bootstrap_phase(self) -> None:
+        with self._phase("bootstrap"):
+            self.bootstrap()
+
+    def _isolation(
+        self, isolation_key: str | None, scheme: str, host: str, port: int
+    ) -> str:
+        """Key for the circuit pool; ``""`` asks for a never-reused circuit."""
+        if isolation_key is None:
+            return f"{scheme}://{host}:{port}"
+        if isolation_key == "":
+            return f"fresh:{secrets.token_hex(8)}"
+        return isolation_key
+
+    def _channel(self, key: str, factory) -> Channel:
+        if self.pool is None:
+            return factory()
+        return self.pool.acquire(key, factory)
+
+    def _channel_failed(self, channel: Channel) -> None:
+        if self.pool is None:
+            channel.close()
+        else:
+            self.pool.discard(channel)
+
+    def _release_channel(self, channel: Channel) -> None:
+        if self.pool is None:
+            channel.close()
+        else:
+            self.pool.release(channel)
+
+    def pick_exit(
+        self, host: str, port: int, exclude: tuple[str, ...] = ()
+    ) -> RelayInfo:
+        """Choose an Exit relay whose published policy admits *host*:*port*.
+
+        Microdescriptors only carry a summary, so this is a best-effort guess:
+        an exit that still refuses the target answers ``REASON_EXITPOLICY``,
+        which the request paths retry on another exit.
+        """
+        excluded = set(exclude)
+        candidates = [
+            relay
+            for relay in self.relays.values()
+            if relay.has_flag("Exit")
+            and relay.is_selectable()
+            and relay.fingerprint not in excluded
+        ]
+        if not candidates:
+            raise TorDirectoryError("No usable Exit relay left to try")
+
+        missing = [
+            relay
+            for relay in candidates
+            if relay.exit_summary is None and relay.microdesc_digest
+        ]
+        if missing:
+            # The summaries arrive with the microdescriptors; cap one selection's
+            # work so the first request does not download every exit's descriptor.
+            if len(missing) > 512:
+                missing = secrets.SystemRandom().sample(missing, 512)
+            self.directory.fetch_microdescriptors(missing)
+
+        ipv6 = _is_ipv6_literal(host)
+        accepting: list[RelayInfo] = []
+        unknown: list[RelayInfo] = []
+        for relay in candidates:
+            verdict = relay.accepts_port(port, ipv6=ipv6)
+            if verdict:
+                accepting.append(relay)
+            elif verdict is None and not ipv6:
+                unknown.append(relay)  # no summary: optimistic for IPv4
+        if accepting:
+            return secrets.choice(accepting)
+        if unknown:
+            return secrets.choice(unknown)
+        if ipv6:
+            raise TorError(
+                f"No exit relay advertises IPv6 access to [{host}]:{port}"
+            )
+        return secrets.choice(candidates)
+
+    def _build_exit_channel(
+        self, host: str, port: int, exclude: tuple[str, ...] = ()
+    ) -> Channel:
+        exit_relay = self.pick_exit(host, port, exclude)
+        with self._phase("circuit"):
+            return Channel(self._build_circuit_to(exit_relay))
+
+    def _build_any_exit_channel(self) -> Channel:
+        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
+        with self._phase("circuit"):
+            return Channel(self._build_circuit_to(exit_relay))
+
+    @staticmethod
+    def _exit_fingerprint(circuit: Circuit) -> str | None:
+        hops = getattr(circuit, "hops", None) or []
+        if not hops:
+            return None
+        return getattr(hops[-1], "fingerprint", None)
+
+    @staticmethod
+    def _retry_delay(attempt: int) -> float:
+        """Bounded exponential backoff between exit retries (seconds)."""
+        return min(0.2 * (2 ** (attempt - 1)), 1.0)
+
+    def _record_retry(
+        self,
+        host: str,
+        port: int,
+        circuit: Circuit,
+        exc: TorStreamError,
+        attempt: int,
+    ) -> None:
+        relay = circuit.hops[-1] if circuit.hops else None
+        self.retry_notes.append(
+            {
+                "host": host,
+                "port": port,
+                "attempt": attempt,
+                "exit": getattr(relay, "nickname", "unknown"),
+                "reason": describe_reason(exc.reason),
+            }
+        )
+
+    def _open_http(
+        self,
+        host: str,
+        port: int,
+        tls: bool,
+        timeout: float,
+        key: str,
+        factory,
+    ) -> HTTPConnection:
+        cache_key = f"{key}|{host}:{port}|{'tls' if tls else 'plain'}"
+        with self._http_lock:
+            cached = self._http_cache.pop(cache_key, None)
+        if cached is not None:
+            if not cached.closed and not cached.circuit.closed:
+                cached.reused = True
+                return cached
+            cached.close()
+
+        channel = self._channel(key, factory)
+        target = channel.onion.hostname() if channel.onion is not None else host
+        try:
+            with self._phase("stream"):
+                stream_id = channel.circuit.begin_stream(target, port, timeout=timeout)
+        except BaseException:
+            self._channel_failed(channel)
+            raise
+        connection = HTTPConnection(channel, stream_id, host, port, tls, timeout)
+        connection.cache_key = cache_key
+        return connection
+
+    def _release_http(self, connection: HTTPConnection, *, reuse: bool) -> None:
+        if reuse and self.keep_alive and not connection.circuit.closed:
+            with self._http_lock:
+                self._http_cache[connection.cache_key] = connection
+            return
+        connection.close()
+        self._release_channel(connection.channel)
+
+    def _discard_http(self, connection: HTTPConnection) -> None:
+        connection.close()
+        self._channel_failed(connection.channel)
+
+    def _http_request(
+        self,
+        host: str,
+        port: int,
+        path: str,
+        *,
+        tls: bool,
+        timeout: float,
+        max_bytes: int,
+        key: str,
+        build_channel,
+        method: str,
+        body: bytes,
+        headers: dict[str, str] | None,
+    ) -> dict:
+        """Run one request, retrying stale streams and refusing exits.
+
+        A kept-alive stream that the peer already closed is retried once on a
+        fresh stream; a stream refused for a retryable reason (timeout, refused,
+        no route, ...) is retried on a different exit, up to ``exit_attempts``.
+        """
+        attempts = max(1, self.exit_attempts)
+        exclude: list[str] = []
+        stale_retried = False
+        for attempt in range(attempts):
+            connection = self._open_http(
+                host, port, tls, timeout, key, lambda: build_channel(tuple(exclude))
+            )
+            reused = connection.reused
+            try:
+                with self._phase("http"):
+                    response, reusable = self._http_exchange(
+                        connection,
+                        host,
+                        port,
+                        path,
+                        timeout,
+                        max_bytes,
+                        method=method,
+                        body=body,
+                        headers=headers,
+                    )
+                default_port = 443 if tls else 80
+                response["url"] = format_url(
+                    "https" if tls else "http", host, port, default_port, path
+                )
+            except TorStreamError as exc:
+                self._discard_http(connection)
+                if reused and not stale_retried:
+                    stale_retried = True
+                    continue
+                fingerprint = self._exit_fingerprint(connection.channel.circuit)
+                if (
+                    fingerprint is None
+                    or not is_retryable(exc.reason)
+                    or attempt + 1 >= attempts
+                ):
+                    raise
+                self._record_retry(
+                    host, port, connection.channel.circuit, exc, attempt + 1
+                )
+                exclude.append(fingerprint)
+                time.sleep(self._retry_delay(attempt + 1))
+                continue
+            except BaseException:
+                self._discard_http(connection)
+                raise
+            self._release_http(connection, reuse=reusable)
+            return response
+        raise TorError(f"Could not complete the request to {host}:{port}")
 
     def bootstrap(self, force: bool = False, ttl: int = 3600) -> "TorClient":
+        if self.bridges:
+            self._prepare_bridges()
         data = self.directory.relays(force=force, ttl=ttl)
         self.relays = data["relays"]
         self.params = data["params"]
@@ -231,6 +622,179 @@ class TorClient:
         if not self.relays:
             raise TorDirectoryError("Consensus produced no usable relays")
         return self
+
+    # -- bridges ------------------------------------------------------------
+
+    def _prepare_bridges(self) -> None:
+        """Fetch and verify the descriptor of every configured bridge."""
+        if not self.bridges:
+            return
+        errors: list[str] = []
+        with self._bridge_lock:
+            for bridge in self.bridges:
+                if not bridge.fingerprint:
+                    errors.append(
+                        f"{bridge.endpoint}: bridge lines need a 40-hex fingerprint"
+                    )
+                    continue
+                if bridge.fingerprint in self._bridge_relays:
+                    continue
+                try:
+                    relay = self._fetch_bridge_descriptor(bridge)
+                except TorError as exc:
+                    errors.append(f"{bridge.endpoint}: {exc}")
+                    continue
+                self._bridge_relays[relay.fingerprint] = (relay, bridge)
+                self.bridge_notes.append(
+                    f"{relay.nickname} via {bridge.method} "
+                    f"({relay.address}:{relay.or_port})"
+                )
+        if not self._bridge_relays:
+            detail = "; ".join(errors[:3]) or "no bridge lines"
+            raise TorDirectoryError(f"No bridge could be used: {detail}")
+
+    def _bridge_for(self, relay: RelayInfo) -> BridgeLine | None:
+        entry = self._bridge_relays.get(relay.fingerprint)
+        return entry[1] if entry else None
+
+    def _fetch_bridge_descriptor(self, bridge: BridgeLine) -> RelayInfo:
+        """Fetch a bridge's own descriptor over a one-hop CREATE_FAST circuit.
+
+        The descriptor is pinned to the bridge line's fingerprint, which also
+        authenticates the link used for every later circuit.
+        """
+        body = self._bridge_http("/tor/server/authority", bridge=bridge)
+        return verify_server_descriptor(body.decode("latin-1"), bridge.fingerprint)
+
+    def _bridge_http(
+        self,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        bridge: BridgeLine | None = None,
+        timeout: float = 30.0,
+        max_bytes: int = 20 * 1024 * 1024,
+    ) -> bytes:
+        """GET a directory document from a bridge over BEGIN_DIR.
+
+        This runs before a consensus exists, so CREATE_FAST supplies the
+        one-hop circuit and the link is not authenticated yet; the returned
+        document must be verified by the caller (a bridge descriptor by its
+        fingerprint, a consensus by its signatures).
+        """
+        if bridge is not None:
+            candidates = [bridge]
+        else:
+            with self._bridge_lock:
+                candidates = [item[1] for item in self._bridge_relays.values()]
+        if not candidates:
+            raise TorDirectoryError("No bridge is available for a directory request")
+
+        errors: list[str] = []
+        extra = "".join(
+            f"{name}: {value}\r\n" for name, value in (headers or {}).items()
+        )
+        for candidate in candidates:
+            stream = None
+            link = None
+            circuit = None
+            try:
+                stream = bridge_stream(candidate, timeout=timeout)
+                link = LinkSession.from_stream(
+                    stream, candidate.address, candidate.port, timeout=timeout
+                )
+                link.negotiate(None, timeout=timeout)
+                fingerprint = candidate.fingerprint or "0" * 40
+                placeholder = RelayInfo(
+                    nickname="bridge",
+                    fingerprint=fingerprint,
+                    identity_digest=bytes.fromhex(fingerprint),
+                    address=candidate.address,
+                    or_port=candidate.port,
+                    dir_port=0,
+                    flags=[],
+                )
+                circuit = Circuit.create_fast(link, placeholder, timeout=timeout)
+                stream_id = circuit.begin_stream("", 0, begin_dir=True, timeout=timeout)
+                request = (
+                    f"GET {path} HTTP/1.0\r\n"
+                    f"Host: {candidate.endpoint}\r\n"
+                    "User-Agent: torv3-python/1.0\r\n"
+                    "Accept-Encoding: identity\r\n"
+                    f"{extra}"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+                circuit.send_data(stream_id, request)
+
+                raw = bytearray()
+                header_end = -1
+                body_length: int | None = None
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline and len(raw) < max_bytes:
+                    try:
+                        chunk = circuit.read_stream_data(
+                            stream_id, max(0.25, deadline - time.monotonic())
+                        )
+                    except TorStreamError:
+                        break
+                    if not chunk:
+                        continue
+                    raw += chunk
+                    if header_end < 0:
+                        position = raw.find(b"\r\n\r\n")
+                        if position >= 0:
+                            header_end = position + 4
+                            parsed_head = parse_http_response(bytes(raw[:header_end]))
+                            length = (
+                                parsed_head["headers"].get("content-length") or [None]
+                            )[0]
+                            if length is not None and str(length).isdigit():
+                                body_length = int(length)
+                    if (
+                        body_length is not None
+                        and header_end >= 0
+                        and len(raw) - header_end >= body_length
+                    ):
+                        break
+                circuit.close_stream(stream_id)
+                if not raw:
+                    raise TorDirectoryError("Bridge returned no directory response")
+                response = parse_http_response(bytes(raw))
+                if response["status"] != 200:
+                    raise TorDirectoryError(
+                        f"Bridge returned HTTP {response['status']} for {path}"
+                    )
+                if not response["body"]:
+                    raise TorDirectoryError("Bridge returned an empty directory response")
+                return response["body"]
+            except TorError as exc:
+                errors.append(f"{candidate.endpoint}: {exc}")
+            finally:
+                if circuit is not None:
+                    circuit.close()
+                elif link is not None:
+                    link.close()
+                elif stream is not None:
+                    stream.close()
+        raise TorDirectoryError(
+            f"Could not fetch {path} from a bridge: {'; '.join(errors[:3])}"
+        )
+
+    def _fetch_directory(
+        self,
+        host: str,
+        port: int,
+        path: str,
+        redirects: int = 3,
+        headers: dict[str, str] | None = None,
+    ) -> bytes:
+        """Directory fetcher that prefers a bridge once one is usable."""
+        if self._bridge_relays:
+            try:
+                return self._bridge_http(path, headers=headers)
+            except TorError:
+                pass
+        return http_get(host, port, path, redirects=redirects, headers=headers)
 
     # -- path selection -----------------------------------------------------
 
@@ -267,9 +831,25 @@ class TorClient:
             guard = self.pick_path(1, ("Guard", "Fast", "Running"), exclude)[0]
         return guard
 
+    def _bridge_guard(self, exclude: list[str] | None = None) -> RelayInfo:
+        excluded = set(exclude or [])
+        with self._bridge_lock:
+            candidates = [
+                relay
+                for fingerprint, (relay, _) in self._bridge_relays.items()
+                if fingerprint not in excluded
+            ]
+        if not candidates:
+            raise TorDirectoryError("No usable bridge left")
+        return candidates[0]
+
     def _path_to(self, target: RelayInfo, exclude: list[str] | None = None) -> list[RelayInfo]:
         exclude = list(exclude or [])
-        guard = self._select_guard(exclude + [target.fingerprint])
+        guard = (
+            self._bridge_guard(exclude + [target.fingerprint])
+            if self._bridge_relays
+            else self._select_guard(exclude + [target.fingerprint])
+        )
         middles = (
             []
             if self.path_length <= 2
@@ -299,11 +879,20 @@ class TorClient:
         if first.ed25519_id is None:
             raise TorDirectoryError(f"No ed25519 identity for {first.nickname}")
 
+        bridge = self._bridge_for(first)
         try:
-            link = LinkSession.connect(first.address, first.or_port, timeout=15.0)
-            link.negotiate(first.ed25519_id, timeout=30.0)
+            if bridge is not None:
+                stream = bridge_stream(bridge, timeout=15.0)
+                link = LinkSession.from_stream(
+                    stream, bridge.address, bridge.port, timeout=15.0
+                )
+                link.negotiate(first.ed25519_id, timeout=30.0)
+            else:
+                link = LinkSession.connect(first.address, first.or_port, timeout=15.0)
+                link.negotiate(first.ed25519_id, timeout=30.0)
         except TorError:
-            self.guards.reject(first.fingerprint)
+            if bridge is None:
+                self.guards.reject(first.fingerprint)
             raise
 
         circuit = Circuit.create(link, first, timeout=20.0)
@@ -313,6 +902,8 @@ class TorClient:
         except TorError:
             circuit.close()
             raise
+        if self.padding:
+            circuit.enable_padding()
         return circuit
 
     def _build_circuit_to(self, target: RelayInfo, exclude: list[str] | None = None, attempts: int = 3) -> Circuit:
@@ -338,6 +929,7 @@ class TorClient:
         max_bytes: int = 8 * 1024 * 1024,
         max_redirects: int = 5,
         client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
     ) -> dict:
         """Fetch *url* through Tor.
 
@@ -355,6 +947,7 @@ class TorClient:
                 timeout=timeout,
                 max_bytes=max_bytes,
                 client_auth_key=client_auth_key,
+                isolation_key=isolation_key,
             )
             if not follow_redirects or response["status"] not in (301, 302, 303, 307, 308):
                 return response
@@ -381,6 +974,7 @@ class TorClient:
         timeout: float,
         max_bytes: int,
         client_auth_key: str | bytes | None,
+        isolation_key: str | None = None,
         method: str = "GET",
         body: bytes = b"",
         headers: dict[str, str] | None = None,
@@ -410,6 +1004,7 @@ class TorClient:
                 timeout=timeout,
                 tls=scheme == "https",
                 client_auth_key=client_auth_key,
+                isolation_key=isolation_key,
                 max_bytes=max_bytes,
                 method=method,
                 body=body,
@@ -424,6 +1019,7 @@ class TorClient:
             path,
             timeout=timeout,
             tls=scheme == "https",
+            isolation_key=isolation_key,
             max_bytes=max_bytes,
             method=method,
             body=body,
@@ -439,36 +1035,29 @@ class TorClient:
         timeout: float,
         tls: bool,
         max_bytes: int,
+        isolation_key: str | None = None,
         method: str = "GET",
         body: bytes = b"",
         headers: dict[str, str] | None = None,
     ) -> dict:
         if not self.relays:
-            self.bootstrap()
-        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
-        circuit = self._build_circuit_to(exit_relay)
-        try:
-            stream_id = circuit.begin_stream(host, port, timeout=timeout)
-            response = self._http_exchange(
-                circuit,
-                stream_id,
-                host,
-                port,
-                path,
-                timeout,
-                max_bytes,
-                tls,
-                method=method,
-                body=body,
-                headers=headers,
-            )
-            default_port = 443 if tls else 80
-            response["url"] = format_url(
-                "https" if tls else "http", host, port, default_port, path
-            )
-            return response
-        finally:
-            circuit.close()
+            self._bootstrap_phase()
+        key = self._isolation(isolation_key, "clearnet", host, port)
+        return self._http_request(
+            host,
+            port,
+            path,
+            tls=tls,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            key=key,
+            build_channel=lambda exclude: self._build_exit_channel(
+                host, port, exclude
+            ),
+            method=method,
+            body=body,
+            headers=headers,
+        )
 
     def _request_onion(
         self,
@@ -480,39 +1069,34 @@ class TorClient:
         tls: bool,
         client_auth_key: str | bytes | None,
         max_bytes: int,
+        isolation_key: str | None = None,
         method: str = "GET",
         body: bytes = b"",
         headers: dict[str, str] | None = None,
     ) -> dict:
-        onion = self._onion_for(host, client_auth_key)
-        rendezvous_circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
+        key = self._isolation(isolation_key, "onion", host, port)
 
-        try:
-            stream_id = rendezvous_circuit.begin_stream(
-                onion.hostname(), port, timeout=timeout
-            )
-            response = self._http_exchange(
-                rendezvous_circuit,
-                stream_id,
-                host,
-                port,
-                path,
-                timeout,
-                max_bytes,
-                tls,
-                method=method,
-                body=body,
-                headers=headers,
-            )
-            default_port = 443 if tls else 80
-            response["url"] = format_url(
-                "https" if tls else "http", host, port, default_port, path
-            )
-            return response
-        finally:
+        def build() -> Channel:
+            onion = self._onion_for(host, client_auth_key)
+            with self._phase("rendezvous"):
+                circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
             if intro_circuit is not None:
                 intro_circuit.close()
-            rendezvous_circuit.close()
+            return Channel(circuit, onion)
+
+        return self._http_request(
+            host,
+            port,
+            path,
+            tls=tls,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            key=key,
+            build_channel=lambda exclude: build(),
+            method=method,
+            body=body,
+            headers=headers,
+        )
 
     def _onion_for(self, host: str, client_auth_key: str | bytes | None) -> OnionV3:
         if not self.relays:
@@ -531,8 +1115,7 @@ class TorClient:
         the introduction circuit (already used, safe to close).  HTTP and raw
         TCP both call this before opening their stream.
         """
-        descriptor = self._fetch_onion_descriptor(onion, timeout)
-        parsed = onion.decrypt_descriptor(descriptor)
+        descriptor, parsed = self._fetch_onion_descriptor(onion, timeout)
 
         revision = int(parsed["revision"])
         accepted = self.descriptor_revisions.get(onion.blinded)
@@ -629,6 +1212,7 @@ class TorClient:
         allow_clearnet: bool = False,
         timeout: float = 45.0,
         client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
     ) -> TorSocket:
         """Open a raw TCP stream to *host*:*port* through a Tor circuit.
 
@@ -646,35 +1230,80 @@ class TorClient:
             raise TorError(f"Invalid port: {port!r}")
 
         if host.endswith(".onion"):
-            onion = self._onion_for(host, client_auth_key)
-            circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
-            try:
-                stream_id = circuit.begin_stream(
-                    onion.hostname(), port, timeout=timeout
-                )
-            except BaseException:
+            key = self._isolation(isolation_key, "tcp-onion", host, port)
+
+            def build() -> Channel:
+                onion = self._onion_for(host, client_auth_key)
+                with self._phase("rendezvous"):
+                    circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
                 if intro_circuit is not None:
                     intro_circuit.close()
-                circuit.close()
+                return Channel(circuit, onion)
+
+            channel = self._channel(key, build)
+            target = channel.onion.hostname()
+            try:
+                with self._phase("stream"):
+                    stream_id = channel.circuit.begin_stream(
+                        target, port, timeout=timeout
+                    )
+            except BaseException:
+                self._channel_failed(channel)
                 raise
-            if intro_circuit is not None:
-                intro_circuit.close()
-            return TorSocket(circuit, stream_id, host, port, timeout=timeout)
+            return TorSocket(
+                channel.circuit,
+                stream_id,
+                host,
+                port,
+                timeout=timeout,
+                on_close=lambda: self._release_channel(channel),
+            )
 
         if not allow_clearnet:
             raise TorError(f"Clearnet access is disabled: {host}")
         if not self.relays:
-            self.bootstrap()
-        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
-        circuit = self._build_circuit_to(exit_relay)
-        try:
-            stream_id = circuit.begin_stream(host, port, timeout=timeout)
-        except BaseException:
-            circuit.close()
-            raise
-        return TorSocket(circuit, stream_id, host, port, timeout=timeout)
+            self._bootstrap_phase()
+        key = self._isolation(isolation_key, "tcp", host, port)
+        attempts = max(1, self.exit_attempts)
+        exclude: list[str] = []
+        for attempt in range(attempts):
+            channel = self._channel(
+                key, lambda: self._build_exit_channel(host, port, tuple(exclude))
+            )
+            try:
+                with self._phase("stream"):
+                    stream_id = channel.circuit.begin_stream(
+                        host, port, timeout=timeout
+                    )
+            except TorStreamError as exc:
+                self._channel_failed(channel)
+                fingerprint = self._exit_fingerprint(channel.circuit)
+                if (
+                    fingerprint is None
+                    or not is_retryable(exc.reason)
+                    or attempt + 1 >= attempts
+                ):
+                    raise
+                self._record_retry(host, port, channel.circuit, exc, attempt + 1)
+                exclude.append(fingerprint)
+                time.sleep(self._retry_delay(attempt + 1))
+                continue
+            except BaseException:
+                self._channel_failed(channel)
+                raise
+            return TorSocket(
+                channel.circuit,
+                stream_id,
+                host,
+                port,
+                timeout=timeout,
+                on_close=lambda: self._release_channel(channel),
+            )
+        raise TorError(f"Could not open a stream to {host}:{port}")
 
-    def resolve(self, hostname: str, *, timeout: float = 45.0) -> list[str]:
+    def resolve(
+        self, hostname: str, *, timeout: float = 45.0, isolation_key: str | None = None
+    ) -> list[str]:
         """Resolve *hostname* through an exit relay (``RELAY_RESOLVE``).
 
         Tor relays forward TCP streams and hostname lookups only; datagram/UDP
@@ -693,31 +1322,50 @@ class TorClient:
             encoded = hostname.encode("ascii", "ignore")
 
         if not self.relays:
-            self.bootstrap()
-        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
-        circuit = self._build_circuit_to(exit_relay)
+            self._bootstrap_phase()
+        key = self._isolation(isolation_key, "resolve", hostname, 0)
+        channel = self._channel(key, self._build_any_exit_channel)
+        circuit = channel.circuit
         try:
-            stream_id = circuit.allocate_stream_id()
-            circuit.send_relay(
-                Commands.RELAY_RESOLVE,
-                stream_id,
-                encoded + b"\x00",
-                circuit.hop_count() - 1,
-            )
-            relay = circuit.wait_for_relay(Commands.RELAY_RESOLVED, timeout)
+            with self._phase("resolve"):
+                stream_id = circuit.allocate_stream_id()
+                circuit.send_relay(
+                    Commands.RELAY_RESOLVE,
+                    stream_id,
+                    encoded + b"\x00",
+                    circuit.hop_count() - 1,
+                )
+                relay = circuit.wait_for_relay(Commands.RELAY_RESOLVED, timeout)
             if relay[1] != stream_id:
                 raise TorError(
                     f"RELAY_RESOLVED arrived on stream {relay[1]}, expected {stream_id}"
                 )
-            return parse_resolve_response(relay[2])
-        finally:
-            circuit.close()
+            answers = parse_resolve_response(relay[2])
+        except BaseException:
+            self._channel_failed(channel)
+            raise
+        self._release_channel(channel)
+        return answers
 
-    def _fetch_onion_descriptor(self, onion: OnionV3, timeout: float) -> bytes:
+    def _fetch_onion_descriptor(
+        self, onion: OnionV3, timeout: float
+    ) -> tuple[bytes, dict]:
+        """Fetch a descriptor, accepting the first HSDir answer that decrypts.
+
+        Each replica's HSDirs are queried concurrently: a descriptor only
+        counts as an answer once its signature, MACs and introduction points
+        validate, so one slow or hostile HSDir cannot supply a bad descriptor
+        while the others are available.  Older revisions than one already
+        accepted are ignored rather than aborting the wider search.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         errors: list[str] = []
         replicas = max(1, int(self.params.get("hsdir_n_replicas", 2)))
         spread = max(1, int(self.params.get("hsdir_spread_fetch", 3)))
         attempts = 0
+        max_attempts = 6
+        min_revision = self.descriptor_revisions.get(onion.blinded, 0)
 
         for replica in range(1, replicas + 1):
             hsdirs = self.responsible_hsdirs(onion, replica)
@@ -725,23 +1373,60 @@ class TorClient:
                 errors.append(f"no responsible HSDir for replica {replica}")
                 continue
 
-            for hsdir in hsdirs[: spread + 1]:
-                if attempts >= 6:
-                    break
-                attempts += 1
-                circuit = None
-                try:
-                    circuit = self._build_circuit_to(hsdir)
-                    return onion.fetch_descriptor(circuit, timeout)
-                except TorError as exc:
-                    errors.append(f"{hsdir.nickname} replica {replica}: {exc}")
-                finally:
-                    if circuit is not None:
-                        circuit.close()
+            batch = hsdirs[: min(spread + 1, max_attempts - attempts)]
+            if not batch:
+                break
+            # One directory round trip for every circuit these HSDirs need.
+            self.directory.fetch_microdescriptors(
+                [relay for relay in batch if relay.ntor_onion_key is None]
+            )
+            attempts += len(batch)
+
+            pool = ThreadPoolExecutor(max_workers=len(batch))
+            try:
+                pending = {
+                    pool.submit(self._descriptor_from_hsdir, onion, hsdir, timeout): hsdir
+                    for hsdir in batch
+                }
+                for future in as_completed(pending):
+                    hsdir = pending[future]
+                    try:
+                        blob, parsed = future.result()
+                    except TorError as exc:
+                        errors.append(f"{hsdir.nickname} replica {replica}: {exc}")
+                        continue
+                    if int(parsed["revision"]) < min_revision:
+                        errors.append(
+                            f"{hsdir.nickname} replica {replica}: revision "
+                            f"{parsed['revision']} is older than {min_revision}"
+                        )
+                        continue
+                    # Return on the first valid answer instead of waiting for
+                    # HSDirs that are still working on theirs.
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return blob, parsed
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            if attempts >= max_attempts:
+                break
 
         raise TorOnionError(
             f"Could not download the descriptor for {onion.hostname()}: {'; '.join(errors)}"
         )
+
+    def _descriptor_from_hsdir(
+        self, onion: OnionV3, hsdir: RelayInfo, timeout: float
+    ) -> tuple[bytes, dict]:
+        """One HSDir attempt: build a circuit, fetch, and validate."""
+        circuit = None
+        try:
+            circuit = self._build_circuit_to(hsdir)
+            descriptor = onion.fetch_descriptor(circuit, timeout)
+            return descriptor, onion.decrypt_descriptor(descriptor)
+        finally:
+            if circuit is not None:
+                circuit.close()
 
     # -- HSDir selection ----------------------------------------------------
 
@@ -843,48 +1528,321 @@ class TorClient:
 
     # -- HTTP ---------------------------------------------------------------
 
+    def _request_headers(
+        self, host: str, headers: dict[str, str] | None
+    ) -> dict[str, str]:
+        """Add the client's ``Accept-Encoding`` and session cookies to a request."""
+        merged = dict(headers or {})
+        lowered = {name.lower() for name in merged}
+        if "accept-encoding" not in lowered:
+            merged["accept-encoding"] = accepted_encodings()
+        if self.use_cookies and "cookie" not in lowered:
+            cookie = self.cookies.header_for(host)
+            if cookie:
+                merged["cookie"] = cookie
+        return merged
+
+    def _finish_response(self, host: str, response: dict) -> dict:
+        """Decode content/text and record ``Set-Cookie`` for one response."""
+        headers = response.get("headers") or {}
+        if self.use_cookies:
+            self.cookies.update(host, headers.get("set-cookie") or [])
+        encoding = (headers.get("content-encoding") or [""])[0]
+        body = response.get("body") or b""
+        if encoding:
+            body = decode_content(body, encoding)
+        content_type = (headers.get("content-type") or [None])[0]
+        text, charset = decode_text(body, content_type)
+        response["body"] = body
+        response["text"] = text
+        response["charset"] = charset
+        return response
+
+    def _read_http_head(
+        self, connection: HTTPConnection, timeout: float, limit: int = 64 * 1024
+    ) -> tuple[int, dict[str, list[str]], bytes]:
+        """Read status and headers, returning any body bytes already buffered."""
+        deadline = time.monotonic() + timeout
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TorError("Timed out waiting for the HTTP response headers")
+            try:
+                chunk = connection.read(max(0.5, remaining))
+            except TorStreamError:
+                break
+            if not chunk:
+                break
+            raw += chunk
+            if len(raw) > limit:
+                raise TorError("HTTP response headers are too large")
+        header_end = raw.find(b"\r\n\r\n")
+        if header_end < 0:
+            raise TorError("Connection closed before the HTTP response headers")
+        parsed = parse_http_response(bytes(raw[: header_end + 4]))
+        return parsed["status"], parsed["headers"], bytes(raw[header_end + 4 :])
+
+    def _url_target(
+        self, url: str, allow_clearnet: bool
+    ) -> tuple[str, int, str, bool]:
+        """Split a URL into ``(host, port, path, tls)``, enforcing the policy."""
+        parts = urlsplit(url)
+        if not parts.hostname:
+            raise TorError(f"Invalid URL: {url}")
+        scheme = parts.scheme.lower()
+        host = parts.hostname.lower()
+        if scheme not in ("http", "https"):
+            raise TorError(f"Unsupported URL scheme: {scheme}://{host}")
+        if not host.endswith(".onion") and not allow_clearnet:
+            raise TorError(f"Clearnet access is disabled: {host}")
+        if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in host) or "/" in host:
+            raise TorError("Invalid characters in URL host")
+        port = parts.port or (443 if scheme == "https" else 80)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in path):
+            raise TorError("Invalid control characters in URL path")
+        return host, port, path, scheme == "https"
+
+    def open(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+        allow_clearnet: bool = False,
+        timeout: float = 45.0,
+        max_bytes: int | None = None,
+        client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
+        decode: bool = True,
+    ) -> StreamedResponse:
+        """Open *url* and return a response whose body streams incrementally.
+
+        The body is framed per ``Content-Length``/chunked rules and decoded as
+        it arrives.  A response read to its framing boundary returns its stream
+        to the keep-alive cache; closing early discards the stream.
+        """
+        host, port, path, tls = self._url_target(url, allow_clearnet)
+        if host.endswith(".onion"):
+            key = self._isolation(isolation_key, "onion", host, port)
+
+            def build() -> Channel:
+                onion = self._onion_for(host, client_auth_key)
+                with self._phase("rendezvous"):
+                    circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
+                if intro_circuit is not None:
+                    intro_circuit.close()
+                return Channel(circuit, onion)
+
+            def build_channel(exclude: tuple[str, ...]) -> Channel:
+                return build()
+
+        else:
+            if not self.relays:
+                self._bootstrap_phase()
+            key = self._isolation(isolation_key, "clearnet", host, port)
+
+            def build_channel(exclude: tuple[str, ...]) -> Channel:
+                return self._build_exit_channel(host, port, exclude)
+
+        connection = self._open_http(
+            host, port, tls, timeout, key, lambda: build_channel(())
+        )
+        authority = format_authority(host, port, 443 if tls else 80)
+        try:
+            request = build_http_request(
+                method,
+                path,
+                authority,
+                body=body,
+                headers=self._request_headers(host, headers),
+                keep_alive=self.keep_alive,
+            )
+            connection.write(request)
+            status, response_headers, leftover = self._read_http_head(connection, timeout)
+        except BaseException:
+            self._discard_http(connection)
+            raise
+        if self.use_cookies:
+            self.cookies.update(host, response_headers.get("set-cookie") or [])
+
+        def release(complete: bool) -> None:
+            self._release_http(connection, reuse=complete and self.keep_alive)
+
+        return StreamedResponse(
+            connection,
+            status,
+            response_headers,
+            leftover=leftover,
+            method=method,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            decode=decode,
+            on_close=release,
+        )
+
+    def iter_body(self, url: str, **kwargs) -> Iterator[bytes]:
+        """Yield the response body of *url* chunk by chunk."""
+        response = self.open(url, **kwargs)
+        try:
+            yield from response.iter_body()
+        finally:
+            response.close()
+
+    def download(
+        self,
+        url: str,
+        path: str,
+        *,
+        resume: bool = False,
+        follow_redirects: bool = False,
+        max_redirects: int = 5,
+        progress: Callable[[int, int | None], None] | None = None,
+        chunk_size: int = 64 * 1024,
+        **open_kwargs,
+    ) -> dict:
+        """Download *url* to *path* without buffering the whole body.
+
+        With ``resume=True`` the existing file size becomes a ``Range`` request:
+        a ``206`` appends, while a server that ignores the range (``200``)
+        restarts the file.  ``progress(written, total)`` is called as data lands.
+        """
+        headers = dict(open_kwargs.pop("headers", None) or {})
+        offset = os.path.getsize(path) if resume and os.path.exists(path) else 0
+        if offset:
+            headers["range"] = f"bytes={offset}-"
+
+        seen = {url}
+        current = url
+        hops = 0
+        while True:
+            response = self.open(current, headers=headers or None, **open_kwargs)
+            location = (response.headers.get("location") or [None])[0]
+            if (
+                not follow_redirects
+                or response.status not in (301, 302, 303, 307, 308)
+                or not location
+                or hops >= max_redirects
+            ):
+                break
+            response.close()
+            nxt = urljoin(current, location)
+            if nxt in seen:
+                raise TorError(f"Redirect loop detected at {nxt}")
+            seen.add(nxt)
+            current = nxt
+            hops += 1
+
+        append = False
+        if offset:
+            if response.status == 416:
+                response.close()
+                return {"path": path, "bytes": offset, "status": 416, "url": current}
+            if response.status == 206:
+                append = True
+            else:
+                offset = 0
+
+        def report(written: int, total: int | None) -> None:
+            if progress is not None:
+                progress(written, total)
+
+        try:
+            written = response.write_to(
+                path, append=append, progress=report, chunk_size=chunk_size
+            )
+            status = response.status
+        finally:
+            response.close()
+        return {"path": path, "bytes": written, "status": status, "url": current}
+
+    def fetch_many(
+        self,
+        urls: Iterable[str],
+        *,
+        workers: int = 4,
+        **request_kwargs,
+    ) -> list[dict]:
+        """Fetch *urls* concurrently, one result per URL.
+
+        Each item is ``{"url", "response", "error"}``: a failing URL records
+        its message in ``error`` instead of aborting the batch.  Requests use
+        the pool's isolation keys, so different targets get different circuits;
+        requests sharing a key are serialized on that circuit's read path.
+        """
+        items = list(urls)
+        if not items:
+            return []
+        if not self.relays:
+            self._bootstrap_phase()
+
+        def run(url: str) -> dict:
+            try:
+                response = self.request(url, **request_kwargs)
+                return {"url": url, "response": response, "error": None}
+            except Exception as exc:  # noqa: BLE001 - reported per URL
+                return {"url": url, "response": None, "error": str(exc)}
+
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            return list(pool.map(run, items))
+
+    async def fetch_many_async(
+        self, urls: Iterable[str], *, workers: int = 4, **request_kwargs
+    ) -> list[dict]:
+        """Awaitable :meth:`fetch_many`, running the workers off the event loop."""
+        import asyncio
+
+        return await asyncio.to_thread(
+            self.fetch_many, urls, workers=workers, **request_kwargs
+        )
+
     def _http_exchange(
         self,
-        circuit: Circuit,
-        stream_id: int,
+        connection: HTTPConnection,
         host: str,
         port: int,
         path: str,
         timeout: float,
         max_bytes: int,
-        tls: bool,
         *,
         method: str = "GET",
         body: bytes = b"",
         headers: dict[str, str] | None = None,
-    ) -> dict:
-        default_port = 443 if tls else 80
+    ) -> tuple[dict, bool]:
+        """Send one request and read its response.
+
+        Returns the parsed response and whether the stream can carry another
+        request: keep-alive framing finished and the server did not ask to
+        close.
+        """
+        default_port = 443 if connection.tls else 80
         authority = format_authority(host, port, default_port)
         request = build_http_request(
-            method, path, authority, body=body, headers=headers
+            method,
+            path,
+            authority,
+            body=body,
+            headers=self._request_headers(host, headers),
+            keep_alive=self.keep_alive,
         )
-
-        stream = CircuitStream(circuit, stream_id)
-        tls_stream: TLSStream | None = None
-        if tls:
-            tls_stream = TLSStream(stream, host, verify=not host.endswith(".onion"), timeout=timeout)
-            tls_stream.write(request)
-        else:
-            circuit.send_data(stream_id, request)
+        connection.write(request)
 
         deadline = time.monotonic() + timeout
         raw = bytearray()
         headers_parsed = False
         content_length: int | None = None
         chunked = False
+        server_closes = False
+        reusable = False
 
         while time.monotonic() < deadline:
             remaining = max(0.5, deadline - time.monotonic())
             try:
-                if tls_stream is not None:
-                    chunk = tls_stream.read(remaining)
-                else:
-                    chunk = circuit.read_stream_data(stream_id, remaining)
+                chunk = connection.read(remaining)
             except TorStreamError:
                 break
             if not chunk:
@@ -897,9 +1855,12 @@ class TorClient:
             if not headers_parsed and b"\r\n\r\n" in raw:
                 headers_parsed = True
                 response = parse_http_response(bytes(raw))
+                connection_header = (response["headers"].get("connection") or [""])[0]
+                server_closes = "close" in connection_header.lower()
                 # HEAD carries no body, and 204/304 never do: stop at the headers
                 # instead of waiting for bytes that will never arrive.
                 if method.upper() == "HEAD" or response["status"] in (204, 304):
+                    reusable = not server_closes
                     break
                 length_header = (response["headers"].get("content-length") or [None])[0]
                 content_length = (
@@ -912,15 +1873,14 @@ class TorClient:
 
             if headers_parsed and content_length is not None:
                 if len(parse_http_response(bytes(raw))["body"]) >= content_length:
+                    reusable = not server_closes
                     break
             elif headers_parsed and chunked and raw.endswith(b"0\r\n\r\n"):
+                reusable = not server_closes
                 break
 
-        if tls_stream is not None:
-            tls_stream.close()
-        circuit.close_stream(stream_id)
-
-        return parse_http_response(bytes(raw))
+        response = self._finish_response(host, parse_http_response(bytes(raw)))
+        return response, reusable and self.keep_alive
 
 
 def link_specifiers_for(relay: RelayInfo) -> list[dict]:

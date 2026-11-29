@@ -14,9 +14,16 @@ import unittest
 from torv3 import TorClient, TorHTTPClient, TorPostClient, TorSocket
 from torv3.cells import Commands, RelayCell
 from torv3.circuit import Circuit, format_addr_port
-from torv3.client import build_http_request, format_authority, format_url, link_specifiers_for
+from torv3.client import (
+    HTTPConnection,
+    build_http_request,
+    format_authority,
+    format_url,
+    link_specifiers_for,
+)
 from torv3.directory import RelayInfo
 from torv3.errors import TorError, TorStreamError
+from torv3.pool import Channel
 from torv3.post import _encode_body
 from torv3.stream import parse_resolve_response
 
@@ -148,9 +155,10 @@ class HttpResponseTests(unittest.TestCase):
         self, response: bytes, method: str = "GET", host: str = "a.onion", **kwargs
     ) -> tuple[dict, FakeCircuit, float]:
         circuit = FakeCircuit([response])
+        connection = HTTPConnection(Channel(circuit), 7, host, 80, False, 1.0)
         started = time.monotonic()
-        result = self.client._http_exchange(
-            circuit, 7, host, 80, "/", 1.0, 10**6, False, method=method, **kwargs
+        result, _reusable = self.client._http_exchange(
+            connection, host, 80, "/", 1.0, 10**6, method=method, **kwargs
         )
         return result, circuit, time.monotonic() - started
 
@@ -178,7 +186,8 @@ class HttpResponseTests(unittest.TestCase):
             headers={"Content-Type": "application/json"},
         )
         sent = b"".join(circuit.sent)
-        self.assertTrue(sent.startswith(b"POST / HTTP/1.0\r\n"))
+        self.assertTrue(sent.startswith(b"POST / HTTP/1.1\r\n"))
+        self.assertIn(b"connection: keep-alive", sent.lower())
         self.assertIn(b"content-length: 7", sent)
         self.assertTrue(sent.endswith(b'{"a":1}'))
         self.assertEqual(result["status"], 201)
@@ -315,7 +324,7 @@ class TorSocketTests(unittest.TestCase):
             def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
                 if self.chunks:
                     return self.chunks.pop(0)
-                raise TorStreamError("closed", 5)
+                raise TorStreamError("closed", 6)  # REASON_DONE
 
         sock = TorSocket(Eof([b"ab", b"cd"]), 3, "a.onion", 80, 1.0)
         self.assertEqual(sock.recv_all(), b"abcd")
@@ -335,7 +344,7 @@ class TorSocketTests(unittest.TestCase):
             def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
                 if self.chunks:
                     return self.chunks.pop(0)
-                raise TorStreamError("timeout", 6)
+                raise TorStreamError("timeout", 7)  # REASON_TIMEOUT
 
         sock = TorSocket(Timeout([b"body"]), 4, "a.onion", 80, 1.0)
         self.assertEqual(sock.recv_all(), b"body")
@@ -343,7 +352,7 @@ class TorSocketTests(unittest.TestCase):
     def test_recv_all_raises_timeout_before_any_data(self) -> None:
         class Timeout(FakeCircuit):
             def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
-                raise TorStreamError("timeout", 6)
+                raise TorStreamError("timeout", 7)  # REASON_TIMEOUT
 
         with self.assertRaises(TorStreamError):
             TorSocket(Timeout([]), 4, "a.onion", 80, 1.0).recv_all()
@@ -351,19 +360,19 @@ class TorSocketTests(unittest.TestCase):
     def test_recv_returns_eof_on_done_reason(self) -> None:
         class Done(FakeCircuit):
             def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
-                raise TorStreamError("closed", 5)
+                raise TorStreamError("closed", 6)  # REASON_DONE
 
         self.assertEqual(TorSocket(Done([]), 4, "a.onion", 80, 1.0).recv(), b"")
 
     def test_recv_names_the_end_reason(self) -> None:
         class Reset(FakeCircuit):
             def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
-                raise TorStreamError("reset", 11)
+                raise TorStreamError("reset", 12)  # REASON_CONNRESET
 
         with self.assertRaises(TorStreamError) as caught:
             TorSocket(Reset([]), 5, "a.onion", 80, 1.0).recv()
+        self.assertEqual(caught.exception.reason, 12)
         self.assertIn("connection reset", str(caught.exception))
-        self.assertEqual(caught.exception.reason, 11)
 
     def test_close_closes_stream_and_circuit(self) -> None:
         circuit = FakeCircuit([])
@@ -528,6 +537,7 @@ class ConnectTests(unittest.TestCase):
     def make_client(circuit):  # noqa: ANN001
         client = TorClient(cache_file=None)
         client.pick_path = lambda hops, flags=(), exclude=(): [object()]  # noqa: ARG005
+        client.pick_exit = lambda host, port, exclude=(): object()  # noqa: ARG005
         client._build_circuit_to = lambda target, exclude=None, attempts=3: circuit  # noqa: ARG005
         client.bootstrap = lambda force=False, ttl=3600: client  # noqa: ARG005
         return client
@@ -536,17 +546,21 @@ class ConnectTests(unittest.TestCase):
         with self.assertRaises(TorError):
             self.make_client(StreamCircuit()).connect("example.com", 80)
 
-    def test_clearnet_stream_reads_and_closes(self) -> None:
+    def test_clearnet_stream_reads_and_is_pooled(self) -> None:
         circuit = StreamCircuit()
         circuit.chunks = [b"HTTP/1.1 200 OK\r\n\r\n"]
-        sock = self.make_client(circuit).connect(
-            "example.com", 80, allow_clearnet=True, timeout=5.0
-        )
+        client = self.make_client(circuit)
+        sock = client.connect("example.com", 80, allow_clearnet=True, timeout=5.0)
         self.assertEqual(circuit.begins, [("example.com", 80)])
         self.assertEqual(sock.recv(), b"HTTP/1.1 200 OK\r\n\r\n")
         sock.close()
         self.assertEqual(circuit.closed_streams, [1])
-        self.assertTrue(circuit.closed)
+        # Closing the socket returns the circuit to the pool, not the network.
+        self.assertFalse(circuit.closed)
+        second = client.connect("example.com", 80, allow_clearnet=True, timeout=5.0)
+        second.close()
+        self.assertEqual(circuit.begins, [("example.com", 80)] * 2)
+        self.assertEqual(client.pool.stats()["reuses"], 1)
 
     def test_invalid_targets_are_rejected(self) -> None:
         client = self.make_client(StreamCircuit())
@@ -570,7 +584,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(circuit.begins, [("abc.onion", 443)])
         self.assertTrue(intro.closed)
         sock.close()
-        self.assertTrue(circuit.closed)
+        self.assertFalse(circuit.closed)
 
     def test_failed_stream_closes_the_circuit(self) -> None:
         circuit = StreamCircuit(begin_error=TorStreamError("refused", 3))
@@ -621,7 +635,8 @@ class ResolveTests(unittest.TestCase):
         self.assertGreater(stream_id, 0)  # tor-spec requires a nonzero stream ID
         self.assertEqual(data, b"example.com\x00")
         self.assertEqual(hop, 2)
-        self.assertTrue(circuit.closed)
+        # The circuit stays pooled for the next lookup instead of being destroyed.
+        self.assertFalse(circuit.closed)
 
     def test_resolve_rejects_a_mismatched_stream_id(self) -> None:
         circuit = StreamCircuit()
@@ -754,6 +769,149 @@ class LinkSpecifierTests(unittest.TestCase):
     def test_identity_specifiers_are_present(self) -> None:
         types = {spec["type"] for spec in link_specifiers_for(self.relay("192.0.2.5"))}
         self.assertEqual(types, {0x00, 0x02, 0x03})
+
+
+class KeepAliveTests(unittest.TestCase):
+    """Framed responses keep the stream open for the next request."""
+
+    def setUp(self) -> None:
+        self.client = TorHTTPClient(cache_file=None)
+
+    def exchange(self, raw: bytes, client=None) -> tuple[dict, bool, FakeCircuit]:
+        client = client or self.client
+        circuit = FakeCircuit([raw])
+        connection = HTTPConnection(Channel(circuit), 3, "a.onion", 80, False, 1.0)
+        response, reusable = client._http_exchange(
+            connection, "a.onion", 80, "/", 1.0, 10**6
+        )
+        return response, reusable, circuit
+
+    def test_content_length_response_is_reusable(self) -> None:
+        response, reusable, circuit = self.exchange(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        )
+        self.assertEqual(response["body"], b"ok")
+        self.assertTrue(reusable)
+        sent = b"".join(circuit.sent).lower()
+        self.assertIn(b"http/1.1", sent)
+        self.assertIn(b"connection: keep-alive", sent)
+
+    def test_connection_close_response_is_not_reusable(self) -> None:
+        _, reusable, _ = self.exchange(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        )
+        self.assertFalse(reusable)
+
+    def test_unframed_response_is_not_reusable(self) -> None:
+        _, reusable, _ = self.exchange(b"HTTP/1.1 200 OK\r\n\r\nbody")
+        self.assertFalse(reusable)
+
+    def test_chunked_response_is_reusable(self) -> None:
+        raw = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"2\r\nok\r\n0\r\n\r\n"
+        )
+        _, reusable, _ = self.exchange(raw)
+        self.assertTrue(reusable)
+
+    def test_reuse_can_be_disabled_per_client(self) -> None:
+        client = TorHTTPClient(cache_file=None, reuse_circuits=False)
+        _, reusable, circuit = self.exchange(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", client
+        )
+        self.assertFalse(reusable)
+        self.assertIn(b"HTTP/1.0", b"".join(circuit.sent))
+
+    def test_cached_connection_is_handed_back(self) -> None:
+        circuit = FakeCircuit([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+        connection = HTTPConnection(Channel(circuit), 3, "a.onion", 80, False, 1.0)
+        connection.cache_key = "k|a.onion:80|plain"
+        self.client._release_http(connection, reuse=True)
+        self.assertIn("k|a.onion:80|plain", self.client._http_cache)
+
+        def factory() -> Channel:  # pragma: no cover - must not run
+            raise AssertionError("a cached connection must be reused")
+
+        again = self.client._open_http("a.onion", 80, False, 1.0, "k", factory)
+        self.assertIs(again, connection)
+        self.assertTrue(again.reused)
+        again.close()
+
+    def test_close_drops_cached_connections(self) -> None:
+        circuit = FakeCircuit([b"HTTP/1.1 200 OK\r\n\r\n"])
+        connection = HTTPConnection(Channel(circuit), 3, "a.onion", 80, False, 1.0)
+        connection.cache_key = "k"
+        self.client._release_http(connection, reuse=True)
+        self.client.close()
+        self.assertFalse(self.client._http_cache)
+        self.assertTrue(connection.closed)
+
+
+class PaddingTests(unittest.TestCase):
+    """Client-side VPADDING cells (tor-spec: recipients ignore them)."""
+
+    @staticmethod
+    def make_circuit() -> tuple[Circuit, FakeLink]:
+        link = FakeLink()
+        return Circuit(link, 0x80000001), link
+
+    def test_padding_is_off_by_default(self) -> None:
+        circuit, link = self.make_circuit()
+        circuit._maybe_pad()
+        self.assertEqual(link.cells, [])
+
+    def test_pad_sends_one_vpadding_cell(self) -> None:
+        circuit, link = self.make_circuit()
+        circuit.pad(7)
+        self.assertEqual(link.cells[0].command, Commands.VPADDING)
+        self.assertEqual(len(link.cells[0].payload), 7)
+        self.assertTrue(link.cells[0].variable)
+
+    def test_enable_padding_emits_while_waiting(self) -> None:
+        circuit, link = self.make_circuit()
+        circuit.enable_padding((0.0, 0.0))
+        circuit._maybe_pad()
+        circuit._maybe_pad()
+        self.assertEqual(
+            [cell.command for cell in link.cells],
+            [Commands.VPADDING, Commands.VPADDING],
+        )
+
+    def test_padding_payload_is_random(self) -> None:
+        circuit, link = self.make_circuit()
+        circuit.pad()
+        circuit.pad()
+        self.assertNotEqual(link.cells[0].payload, link.cells[1].payload)
+
+    def test_closed_circuit_cannot_pad(self) -> None:
+        circuit, _ = self.make_circuit()
+        circuit.closed = True
+        with self.assertRaises(TorError):
+            circuit.pad()
+
+
+class SocketOwnershipTests(unittest.TestCase):
+    def test_on_close_keeps_the_circuit_alive(self) -> None:
+        circuit = FakeCircuit([])
+        calls: list[bool] = []
+        sock = TorSocket(
+            circuit, 9, "a.onion", 80, 1.0, on_close=lambda: calls.append(True)
+        )
+        sock.close()
+        self.assertEqual(calls, [True])
+        self.assertFalse(circuit.closed)
+        self.assertEqual(circuit.closed_streams, [9])
+
+    def test_without_on_close_the_circuit_is_closed(self) -> None:
+        circuit = FakeCircuit([])
+        TorSocket(circuit, 9, "a.onion", 80, 1.0).close()
+        self.assertTrue(circuit.closed)
+
+    def test_ipv6_endpoint_is_bracketed(self) -> None:
+        self.assertEqual(
+            TorSocket(FakeCircuit([]), 1, "2001:db8::1", 80).endpoint,
+            "[2001:db8::1]:80",
+        )
 
 
 if __name__ == "__main__":

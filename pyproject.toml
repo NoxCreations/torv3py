@@ -11,6 +11,11 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = ["cryptography>=44"]
 
+[project.optional-dependencies]
+# Embedded Snowflake: aiortc supplies WebRTC/DTLS/SCTP in-process.  No
+# external pluggable-transport binary is used for any transport.
+snowflake = ["aiortc>=1.9"]
+
 [project.scripts]
 torv3 = "torv3.__main__:main"
 

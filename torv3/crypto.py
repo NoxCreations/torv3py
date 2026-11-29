@@ -223,6 +223,25 @@ def ntor_client_keys(
     }
 
 
+def kdf_tor(key_material: bytes) -> dict[str, bytes]:
+    """KDF-TOR (tor-spec §5.2.2), used by CREATE_FAST and TAP.
+
+    Returns ``kh`` (the handshake proof), the digest seeds ``df``/``db`` and
+    the 16-byte AES keys ``kf``/``kb``.
+    """
+    stream = b"".join(
+        hashlib.sha1(key_material + bytes([counter])).digest()
+        for counter in range(5)
+    )
+    return {
+        "kh": stream[0:20],
+        "df": stream[20:40],
+        "db": stream[40:60],
+        "kf": stream[60:76],
+        "kb": stream[76:92],
+    }
+
+
 def ntor_onion_skin(node_id: bytes, onion_key: bytes, client_public: bytes) -> bytes:
     if len(node_id) != 20:
         raise TorProtocolError("Node ID must be 20 bytes")
