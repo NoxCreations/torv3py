@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import struct
 import time
@@ -18,6 +19,25 @@ from .crypto import (
 from .directory import RelayInfo
 from .errors import TorError, TorProtocolError, TorStreamError
 from .link import LinkSession
+
+
+def format_addr_port(host: str, port: int) -> str:
+    """Render RELAY_BEGIN's ADDRPORT, bracketing IPv6 literals.
+
+    tor-spec §6.2: ADDRPORT is ``ADDRESS | ':' | PORT | [00]`` and an IPv6
+    ADDRESS must be surrounded by square brackets.  Tor's address parser
+    requires the brackets whenever a port is present, so a bare literal would
+    be read as a malformed hostname.
+    """
+    host = (host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            host = f"[{host}]"
+    except ValueError:
+        pass
+    return f"{host}:{port}"
 
 
 class CircuitLayer:
@@ -222,7 +242,7 @@ class Circuit:
             self.send_relay(
                 Commands.RELAY_BEGIN,
                 stream_id,
-                f"{host}:{port}".encode() + b"\x00",
+                format_addr_port(host, port).encode() + b"\x00",
                 len(self.layers) - 1,
             )
 

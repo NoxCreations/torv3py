@@ -1,13 +1,14 @@
-"""Request-body (POST/PUT) support on top of :class:`torv3.client.TorClient`.
+"""HTTP methods with bodies on top of :class:`torv3.client.TorClient`.
 
 ``TorClient`` only ever writes a ``GET`` request line, which is all a page
 fetch or a descriptor download needs.  Endpoints that take a body -- service
 registration, heartbeat/check-in pings, result reporting, and file uploads --
 need a ``Content-Length`` and a method that is not ``GET``.
 
-``TorPostClient`` reuses the consensus, circuit, introduction and rendezvous
-code from ``TorClient`` unchanged and only adds the body-carrying request path,
-so those calls run over a v3 onion service exactly like ``GET`` does.
+``TorHTTPClient`` reuses the consensus, circuit, introduction and rendezvous
+code from ``TorClient`` unchanged and only adds the body-carrying request path
+plus every verb, so those calls run over a v3 onion service exactly like
+``GET`` does.  ``TorPostClient`` remains as an alias for the new name.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _METHOD_CHANGING_STATUSES = (301, 302, 303)
 
 
-class TorPostClient(TorClient):
-    """A :class:`~torv3.client.TorClient` that can send request bodies."""
+class TorHTTPClient(TorClient):
+    """A :class:`~torv3.client.TorClient` with every HTTP verb and bodies."""
 
     def send(
         self,
@@ -125,7 +126,7 @@ class TorPostClient(TorClient):
           ``(filename, data)``, ``(filename, data, content_type)`` or open file
           objects.  Plain form fields may accompany them through ``data``.
         """
-        return self._body_request(
+        return self.request_body(
             "POST",
             url,
             json=json,
@@ -142,29 +143,29 @@ class TorPostClient(TorClient):
 
     def get(self, url: str, **kwargs: Any) -> dict:
         """GET through the body-capable transport (a body is allowed)."""
-        return self._body_request("GET", url, **kwargs)
+        return self.request_body("GET", url, **kwargs)
 
     def put(self, url: str, **kwargs: Any) -> dict:
         """PUT; takes the same body arguments as :meth:`post`."""
-        return self._body_request("PUT", url, **kwargs)
+        return self.request_body("PUT", url, **kwargs)
 
     def patch(self, url: str, **kwargs: Any) -> dict:
         """PATCH; takes the same body arguments as :meth:`post`."""
-        return self._body_request("PATCH", url, **kwargs)
+        return self.request_body("PATCH", url, **kwargs)
 
     def delete(self, url: str, **kwargs: Any) -> dict:
         """DELETE, optionally with a body; same arguments as :meth:`post`."""
-        return self._body_request("DELETE", url, **kwargs)
+        return self.request_body("DELETE", url, **kwargs)
 
     def head(self, url: str, **kwargs: Any) -> dict:
         """HEAD: the response is read up to the headers and has no body."""
-        return self._body_request("HEAD", url, **kwargs)
+        return self.request_body("HEAD", url, **kwargs)
 
     def options(self, url: str, **kwargs: Any) -> dict:
         """OPTIONS; takes the same body arguments as :meth:`post`."""
-        return self._body_request("OPTIONS", url, **kwargs)
+        return self.request_body("OPTIONS", url, **kwargs)
 
-    def _body_request(
+    def request_body(
         self,
         method: str,
         url: str,
@@ -196,6 +197,10 @@ class TorPostClient(TorClient):
             max_redirects=max_redirects,
             client_auth_key=client_auth_key,
         )
+
+
+# Backwards-compatible name: the class started life as a POST-only client.
+TorPostClient = TorHTTPClient
 
 
 def _has_header(headers: Mapping[str, str], name: str) -> bool:
@@ -296,5 +301,5 @@ def _encode_multipart(fields: Any, files: Any) -> tuple[str, bytes]:
 
 
 def post(url: str, **kwargs: Any) -> dict:
-    """One-shot wrapper: POST one URL with a fresh :class:`TorPostClient`."""
-    return TorPostClient.create().post(url, **kwargs)
+    """One-shot wrapper: POST one URL with a fresh :class:`TorHTTPClient`."""
+    return TorHTTPClient.create().post(url, **kwargs)

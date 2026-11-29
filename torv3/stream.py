@@ -147,7 +147,16 @@ class TorSocket:
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = self.recv()
+            try:
+                chunk = self.recv()
+            except TorStreamError as exc:
+                # Exits habitually close a finished stream with REASON_TIMEOUT
+                # ("timeout") instead of REASON_DONE once the peer is gone, so
+                # after the first byte that is a normal end of file.  Before any
+                # data it still means the stream itself timed out.
+                if exc.reason == REASON_TIMEOUT and chunks:
+                    return b"".join(chunks)
+                raise
             if not chunk:
                 return b"".join(chunks)
             chunks.append(chunk)

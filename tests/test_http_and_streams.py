@@ -11,8 +11,11 @@ import struct
 import time
 import unittest
 
-from torv3 import TorPostClient, TorSocket
-from torv3.client import build_http_request
+from torv3 import TorClient, TorHTTPClient, TorPostClient, TorSocket
+from torv3.cells import Commands, RelayCell
+from torv3.circuit import Circuit, format_addr_port
+from torv3.client import build_http_request, format_authority, format_url, link_specifiers_for
+from torv3.directory import RelayInfo
 from torv3.errors import TorError, TorStreamError
 from torv3.post import _encode_body
 from torv3.stream import parse_resolve_response
@@ -139,13 +142,15 @@ class BodyEncodingTests(unittest.TestCase):
 
 class HttpResponseTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.client = TorPostClient(cache_file=None)
+        self.client = TorHTTPClient(cache_file=None)
 
-    def exchange(self, response: bytes, method: str = "GET", **kwargs) -> tuple[dict, FakeCircuit, float]:
+    def exchange(
+        self, response: bytes, method: str = "GET", host: str = "a.onion", **kwargs
+    ) -> tuple[dict, FakeCircuit, float]:
         circuit = FakeCircuit([response])
         started = time.monotonic()
         result = self.client._http_exchange(
-            circuit, 7, "a.onion", 80, "/", 1.0, 10**6, False, method=method, **kwargs
+            circuit, 7, host, 80, "/", 1.0, 10**6, False, method=method, **kwargs
         )
         return result, circuit, time.monotonic() - started
 
@@ -179,6 +184,12 @@ class HttpResponseTests(unittest.TestCase):
         self.assertEqual(result["status"], 201)
         self.assertEqual(result["body"], b"ok")
 
+    def test_ipv6_host_header_is_bracketed(self) -> None:
+        _, circuit, _ = self.exchange(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", host="2001:db8::1"
+        )
+        self.assertIn(b"host: [2001:db8::1]", b"".join(circuit.sent))
+
     def test_content_length_drives_the_read_boundary(self) -> None:
         result, _, _ = self.exchange(
             b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\ntrail"
@@ -187,7 +198,7 @@ class HttpResponseTests(unittest.TestCase):
 
 
 class VerbRoutingTests(unittest.TestCase):
-    class Recorder(TorPostClient):
+    class Recorder(TorHTTPClient):
         def __init__(self) -> None:
             super().__init__(cache_file=None)
             self.calls: list[tuple[str, str, bytes]] = []
@@ -236,7 +247,7 @@ class VerbRoutingTests(unittest.TestCase):
 
 
 class RedirectTests(unittest.TestCase):
-    class Recorder(TorPostClient):
+    class Recorder(TorHTTPClient):
         def __init__(self) -> None:
             super().__init__(cache_file=None)
             self.calls: list[tuple[str, str, bytes, dict]] = []
@@ -298,6 +309,44 @@ class TorSocketTests(unittest.TestCase):
         self.assertEqual(sock.send(b"ping"), 4)
         sock.sendall(b"pong")
         self.assertEqual(circuit.sent, [b"ping", b"pong"])
+
+    def test_recv_all_reads_until_eof(self) -> None:
+        class Eof(FakeCircuit):
+            def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
+                if self.chunks:
+                    return self.chunks.pop(0)
+                raise TorStreamError("closed", 5)
+
+        sock = TorSocket(Eof([b"ab", b"cd"]), 3, "a.onion", 80, 1.0)
+        self.assertEqual(sock.recv_all(), b"abcd")
+
+    def test_endpoint_and_timeout_accessors(self) -> None:
+        sock = TorSocket(FakeCircuit([]), 3, "abc.onion", 443, timeout=2.5)
+        self.assertEqual(sock.endpoint, "abc.onion:443")
+        self.assertEqual(sock.gettimeout(), 2.5)
+        sock.settimeout(7)
+        self.assertEqual(sock.gettimeout(), 7)
+        self.assertIn("abc.onion:443", repr(sock))
+
+    def test_recv_all_treats_relay_timeout_as_eof_after_data(self) -> None:
+        # Exit relays close finished streams with reason 6 (timeout) once the
+        # peer has gone; recv_all must not turn that into a failure.
+        class Timeout(FakeCircuit):
+            def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
+                if self.chunks:
+                    return self.chunks.pop(0)
+                raise TorStreamError("timeout", 6)
+
+        sock = TorSocket(Timeout([b"body"]), 4, "a.onion", 80, 1.0)
+        self.assertEqual(sock.recv_all(), b"body")
+
+    def test_recv_all_raises_timeout_before_any_data(self) -> None:
+        class Timeout(FakeCircuit):
+            def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
+                raise TorStreamError("timeout", 6)
+
+        with self.assertRaises(TorStreamError):
+            TorSocket(Timeout([]), 4, "a.onion", 80, 1.0).recv_all()
 
     def test_recv_returns_eof_on_done_reason(self) -> None:
         class Done(FakeCircuit):
@@ -381,6 +430,330 @@ class ResolveParsingTests(unittest.TestCase):
             0x04, bytes([5, 6, 7, 8])
         )
         self.assertEqual(parse_resolve_response(payload), ["1.2.3.4", "5.6.7.8"])
+
+
+class AliasAndRequestBodyTests(unittest.TestCase):
+    def test_torpostclient_is_an_alias(self) -> None:
+        self.assertIs(TorPostClient, TorHTTPClient)
+
+    def test_request_body_encodes_json(self) -> None:
+        calls: list[tuple] = []
+
+        class Capture(TorHTTPClient):
+            def __init__(self) -> None:
+                super().__init__(cache_file=None)
+
+            def send(self, method, url, body=b"", **kwargs):  # noqa: ANN001, ANN003
+                calls.append((method, url, bytes(body), dict(kwargs.get("headers") or {})))
+                return {"status": 200, "headers": {}, "body": b"", "url": url}
+
+        Capture().request_body("PATCH", "http://a.onion/x", json={"a": 1})
+        self.assertEqual(calls[0][0], "PATCH")
+        self.assertEqual(calls[0][2], b'{"a":1}')
+        self.assertEqual(calls[0][3].get("content-type"), "application/json")
+
+    def test_request_body_without_payload(self) -> None:
+        calls: list[tuple] = []
+
+        class Capture(TorHTTPClient):
+            def __init__(self) -> None:
+                super().__init__(cache_file=None)
+
+            def send(self, method, url, body=b"", **kwargs):  # noqa: ANN001, ANN003
+                calls.append((method, url, bytes(body), dict(kwargs.get("headers") or {})))
+                return {"status": 200, "headers": {}, "body": b"", "url": url}
+
+        Capture().request_body("HEAD", "http://a.onion/x")
+        self.assertEqual(calls[0][:3], ("HEAD", "http://a.onion/x", b""))
+        self.assertNotIn("content-type", calls[0][3])
+
+
+class StreamCircuit:
+    """Circuit fake used by connect() and resolve()."""
+
+    def __init__(self, begin_error: Exception | None = None) -> None:
+        self.begins: list[tuple[str, int]] = []
+        self.closed_streams: list[int] = []
+        self.sent: list[bytes] = []
+        self.relays: list[tuple[int, int, bytes, int | None]] = []
+        self.chunks: list[bytes] = []
+        self.closed = False
+        self.begin_error = begin_error
+        self.payload = b""
+        self.reply_stream_id: int | None = None
+        self._next_id = 1
+
+    def allocate_stream_id(self) -> int:
+        value = self._next_id
+        self._next_id += 1
+        return value
+
+    def begin_stream(self, host, port, begin_dir=False, timeout=15.0):  # noqa: ANN001
+        self.begins.append((host, port))
+        if self.begin_error is not None:
+            raise self.begin_error
+        return self.allocate_stream_id()
+
+    def hop_count(self) -> int:
+        return 3
+
+    def send_relay(self, command, stream_id, data, hop=None, early=False):  # noqa: ANN001
+        self.relays.append((command, stream_id, bytes(data), hop))
+
+    def wait_for_relay(self, expected_command, timeout=15.0):  # noqa: ANN001
+        if self.reply_stream_id is not None:
+            reply = self.reply_stream_id
+        else:
+            reply = self.relays[-1][1] if self.relays else 0
+        return (expected_command, reply, self.payload, 2)
+
+    def send_data(self, stream_id, data):  # noqa: ANN001
+        self.sent.append(bytes(data))
+
+    def read_stream_data(self, stream_id, timeout):  # noqa: ANN001
+        return b""
+
+    def read_stream_data_if_available(self, stream_id, timeout):  # noqa: ANN001
+        return self.chunks.pop(0) if self.chunks else None
+
+    def close_stream(self, stream_id):  # noqa: ANN001
+        self.closed_streams.append(stream_id)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ConnectTests(unittest.TestCase):
+    @staticmethod
+    def make_client(circuit):  # noqa: ANN001
+        client = TorClient(cache_file=None)
+        client.pick_path = lambda hops, flags=(), exclude=(): [object()]  # noqa: ARG005
+        client._build_circuit_to = lambda target, exclude=None, attempts=3: circuit  # noqa: ARG005
+        client.bootstrap = lambda force=False, ttl=3600: client  # noqa: ARG005
+        return client
+
+    def test_clearnet_needs_the_opt_in(self) -> None:
+        with self.assertRaises(TorError):
+            self.make_client(StreamCircuit()).connect("example.com", 80)
+
+    def test_clearnet_stream_reads_and_closes(self) -> None:
+        circuit = StreamCircuit()
+        circuit.chunks = [b"HTTP/1.1 200 OK\r\n\r\n"]
+        sock = self.make_client(circuit).connect(
+            "example.com", 80, allow_clearnet=True, timeout=5.0
+        )
+        self.assertEqual(circuit.begins, [("example.com", 80)])
+        self.assertEqual(sock.recv(), b"HTTP/1.1 200 OK\r\n\r\n")
+        sock.close()
+        self.assertEqual(circuit.closed_streams, [1])
+        self.assertTrue(circuit.closed)
+
+    def test_invalid_targets_are_rejected(self) -> None:
+        client = self.make_client(StreamCircuit())
+        for host, port in (
+            ("example.com", 0),
+            ("example.com", 70000),
+            ("exa mple.com", 80),
+            ("a/b", 80),
+            ("", 80),
+        ):
+            with self.assertRaises(TorError):
+                client.connect(host, port, allow_clearnet=True)
+
+    def test_onion_stream_uses_rendezvous(self) -> None:
+        circuit, intro = StreamCircuit(), StreamCircuit()
+        client = self.make_client(circuit)
+        onion = type("Onion", (), {"hostname": lambda self: "abc.onion"})()
+        client._onion_for = lambda host, key: onion  # noqa: ARG005
+        client._onion_rendezvous = lambda target, timeout: (circuit, intro)  # noqa: ARG005
+        sock = client.connect("abc.onion", 443, timeout=5.0)
+        self.assertEqual(circuit.begins, [("abc.onion", 443)])
+        self.assertTrue(intro.closed)
+        sock.close()
+        self.assertTrue(circuit.closed)
+
+    def test_failed_stream_closes_the_circuit(self) -> None:
+        circuit = StreamCircuit(begin_error=TorStreamError("refused", 3))
+        with self.assertRaises(TorStreamError):
+            self.make_client(circuit).connect("example.com", 80, allow_clearnet=True)
+        self.assertTrue(circuit.closed)
+
+    def test_connect_brackets_ipv6_targets_on_the_wire(self) -> None:
+        # End to end from connect() through the real Circuit into RELAY_BEGIN.
+        link = FakeLink()
+        circuit = Circuit(link, 0x80000001)
+        circuit.next_stream_event = lambda stream_id, timeout: (  # noqa: ARG005
+            Commands.RELAY_CONNECTED,
+            b"",
+        )
+        sock = self.make_client(circuit).connect(
+            "2001:db8::1", 80, allow_clearnet=True, timeout=5.0
+        )
+        begin = [
+            cell for cell in link.cells if RelayCell.command(cell.payload) == Commands.RELAY_BEGIN
+        ]
+        self.assertEqual(len(begin), 1)
+        self.assertEqual(RelayCell.data(begin[0].payload), b"[2001:db8::1]:80\x00")
+        sock.close()
+
+
+class ResolveTests(unittest.TestCase):
+    @staticmethod
+    def make_client(circuit):  # noqa: ANN001
+        client = TorClient(cache_file=None)
+        client.pick_path = lambda hops, flags=(), exclude=(): [object()]  # noqa: ARG005
+        client._build_circuit_to = lambda target, exclude=None, attempts=3: circuit  # noqa: ARG005
+        client.bootstrap = lambda force=False, ttl=3600: client  # noqa: ARG005
+        return client
+
+    @staticmethod
+    def answer(value: bytes) -> bytes:
+        return bytes([0x04, len(value)]) + value + struct.pack(">I", 60)
+
+    def test_resolve_sends_relay_resolve_and_parses(self) -> None:
+        circuit = StreamCircuit()
+        circuit.payload = self.answer(bytes([1, 2, 3, 4]))
+        self.assertEqual(
+            self.make_client(circuit).resolve("example.com", timeout=5.0), ["1.2.3.4"]
+        )
+        command, stream_id, data, hop = circuit.relays[0]
+        self.assertEqual(command, 11)  # RELAY_RESOLVE
+        self.assertGreater(stream_id, 0)  # tor-spec requires a nonzero stream ID
+        self.assertEqual(data, b"example.com\x00")
+        self.assertEqual(hop, 2)
+        self.assertTrue(circuit.closed)
+
+    def test_resolve_rejects_a_mismatched_stream_id(self) -> None:
+        circuit = StreamCircuit()
+        circuit.payload = self.answer(bytes([1, 2, 3, 4]))
+        circuit.reply_stream_id = 99
+        with self.assertRaises(TorError):
+            self.make_client(circuit).resolve("example.com", timeout=5.0)
+        self.assertTrue(circuit.closed)
+
+    def test_resolve_reports_exit_failures(self) -> None:
+        circuit = StreamCircuit()
+        circuit.payload = bytes([0xF0, 0]) + struct.pack(">I", 0)
+        with self.assertRaises(TorError):
+            self.make_client(circuit).resolve("example.com", timeout=5.0)
+
+    def test_resolve_rejects_bad_hostnames(self) -> None:
+        client = self.make_client(StreamCircuit())
+        for hostname in ("", "bad\r\nhost", "with space"):
+            with self.assertRaises(TorError):
+                client.resolve(hostname)
+
+
+class FakeLink:
+    """Link stand-in that records the cells a circuit writes."""
+
+    def __init__(self) -> None:
+        self.cells: list = []
+        self.closed = False
+
+    def send_cell(self, cell) -> None:  # noqa: ANN001
+        self.cells.append(cell)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class AddrPortTests(unittest.TestCase):
+    def test_hostname(self) -> None:
+        self.assertEqual(format_addr_port("example.com", 80), "example.com:80")
+
+    def test_ipv4_is_unbracketed(self) -> None:
+        self.assertEqual(format_addr_port("192.0.2.5", 443), "192.0.2.5:443")
+
+    def test_ipv6_is_bracketed(self) -> None:
+        # tor-spec §6.2 requires square brackets around an IPv6 ADDRESS.
+        self.assertEqual(format_addr_port("2001:db8::1", 80), "[2001:db8::1]:80")
+
+    def test_already_bracketed_is_not_doubled(self) -> None:
+        self.assertEqual(format_addr_port("[2001:db8::1]", 80), "[2001:db8::1]:80")
+
+    def test_empty_host(self) -> None:
+        self.assertEqual(format_addr_port("", 0), ":0")
+
+    def test_authority_brackets_ipv6(self) -> None:
+        self.assertEqual(format_authority("2001:db8::1", 80, 80), "[2001:db8::1]")
+        self.assertEqual(format_authority("2001:db8::1", 8080, 80), "[2001:db8::1]:8080")
+        self.assertEqual(format_authority("example.com", 80, 80), "example.com")
+
+    def test_url_brackets_ipv6(self) -> None:
+        self.assertEqual(
+            format_url("http", "2001:db8::1", 80, 80, "/x"), "http://[2001:db8::1]/x"
+        )
+        self.assertEqual(
+            format_url("https", "2001:db8::1", 8443, 443, "/"), "https://[2001:db8::1]:8443/"
+        )
+
+
+class BeginStreamTests(unittest.TestCase):
+    @staticmethod
+    def make_circuit():
+        link = FakeLink()
+        circuit = Circuit(link, 0x80000001)
+        circuit.next_stream_event = lambda stream_id, timeout: (  # noqa: ARG005
+            Commands.RELAY_CONNECTED,
+            b"",
+        )
+        return circuit, link
+
+    def begin_data(self, host: str, port: int) -> bytes:
+        """Run begin_stream and return the RELAY_BEGIN data field."""
+        circuit, link = self.make_circuit()
+        stream_id = circuit.begin_stream(host, port)
+        self.assertGreater(stream_id, 0)
+        cell = link.cells[0]
+        self.assertEqual(cell.command, Commands.RELAY)
+        self.assertEqual(RelayCell.command(cell.payload), Commands.RELAY_BEGIN)
+        return RelayCell.data(cell.payload)
+
+    def test_ipv6_begin_brackets_the_address(self) -> None:
+        self.assertEqual(self.begin_data("2001:db8::1", 80), b"[2001:db8::1]:80\x00")
+
+    def test_hostname_begin_is_unchanged(self) -> None:
+        self.assertEqual(self.begin_data("example.com", 80), b"example.com:80\x00")
+
+    def test_ipv4_begin_is_unbracketed(self) -> None:
+        self.assertEqual(self.begin_data("192.0.2.5", 443), b"192.0.2.5:443\x00")
+
+    def test_onion_begin_is_unchanged(self) -> None:
+        host = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+        self.assertEqual(self.begin_data(host, 80), host.encode() + b":80\x00")
+
+
+class LinkSpecifierTests(unittest.TestCase):
+    @staticmethod
+    def relay(address: str) -> RelayInfo:
+        return RelayInfo(
+            nickname="relay",
+            fingerprint="AB" * 20,
+            identity_digest=b"\x01" * 20,
+            address=address,
+            or_port=9001,
+            dir_port=0,
+            ed25519_id=b"\x02" * 32,
+        )
+
+    def test_ipv4_relay_uses_type_0x00(self) -> None:
+        specs = link_specifiers_for(self.relay("192.0.2.5"))
+        v4 = [spec for spec in specs if spec["type"] == 0x00]
+        self.assertEqual(len(v4), 1)
+        self.assertEqual(len(v4[0]["data"]), 6)  # 4-byte address + 2-byte port
+
+    def test_ipv6_relay_uses_type_0x04(self) -> None:
+        specs = link_specifiers_for(self.relay("2001:db8::1"))
+        v6 = [spec for spec in specs if spec["type"] == 0x04]
+        self.assertEqual(len(v6), 1)
+        self.assertEqual(len(v6[0]["data"]), 18)  # 16-byte address + 2-byte port
+        self.assertEqual(v6[0]["data"][:16], bytes.fromhex("20010db8000000000000000000000001"))
+        self.assertFalse([spec for spec in specs if spec["type"] == 0x00])
+
+    def test_identity_specifiers_are_present(self) -> None:
+        types = {spec["type"] for spec in link_specifiers_for(self.relay("192.0.2.5"))}
+        self.assertEqual(types, {0x00, 0x02, 0x03})
 
 
 if __name__ == "__main__":

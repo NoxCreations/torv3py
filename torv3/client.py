@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -84,6 +85,26 @@ def build_http_request(
         return head.encode("latin-1") + body
     except UnicodeEncodeError as exc:
         raise TorError("HTTP request contains characters outside Latin-1") from exc
+
+
+def _is_ipv6_literal(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
+
+
+def format_authority(host: str, port: int, default_port: int) -> str:
+    """Host header value; IPv6 literals must be bracketed (RFC 3986)."""
+    display = f"[{host}]" if _is_ipv6_literal(host) else host
+    return display + ("" if port == default_port else f":{port}")
+
+
+def format_url(scheme: str, host: str, port: int, default_port: int, path: str) -> str:
+    """Reassembled request URL, bracketing an IPv6 host."""
+    display = f"[{host}]" if _is_ipv6_literal(host) else host
+    suffix = "" if port == default_port else f":{port}"
+    return f"{scheme}://{display}{suffix}{path}"
 
 
 class GuardSet:
@@ -442,10 +463,8 @@ class TorClient:
                 headers=headers,
             )
             default_port = 443 if tls else 80
-            response["url"] = (
-                f"{'https' if tls else 'http'}://{host}"
-                + ("" if port == default_port else f":{port}")
-                + path
+            response["url"] = format_url(
+                "https" if tls else "http", host, port, default_port, path
             )
             return response
         finally:
@@ -486,10 +505,8 @@ class TorClient:
                 headers=headers,
             )
             default_port = 443 if tls else 80
-            response["url"] = (
-                f"{'https' if tls else 'http'}://{host}"
-                + ("" if port == default_port else f":{port}")
-                + path
+            response["url"] = format_url(
+                "https" if tls else "http", host, port, default_port, path
             )
             return response
         finally:
@@ -842,7 +859,7 @@ class TorClient:
         headers: dict[str, str] | None = None,
     ) -> dict:
         default_port = 443 if tls else 80
-        authority = host + ("" if port == default_port else f":{port}")
+        authority = format_authority(host, port, default_port)
         request = build_http_request(
             method, path, authority, body=body, headers=headers
         )
@@ -912,10 +929,12 @@ def link_specifiers_for(relay: RelayInfo) -> list[dict]:
         import ipaddress
 
         address = ipaddress.ip_address(relay.address)
-        if address.version == 4:
-            specs.append(
-                {"type": 0x00, "data": address.packed + struct.pack(">H", relay.or_port)}
-            )
+        # 0x00 is TLS-over-TCP with an IPv4 address, 0x04 the IPv6 equivalent;
+        # this mirrors the specifier types Circuit.extend already emits.
+        spec_type = 0x00 if address.version == 4 else 0x04
+        specs.append(
+            {"type": spec_type, "data": address.packed + struct.pack(">H", relay.or_port)}
+        )
     except ValueError:
         pass
     specs.append({"type": 0x02, "data": relay.identity_digest})

@@ -77,6 +77,44 @@ python -m torv3 http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.
 `--cache PATH` overrides the consensus cache. `--client-auth-key` accepts a
 32-byte base64 x25519 key for services that require client authorization.
 
+Any method or body works from the shell too, so a POST to an onion service
+needs no Python:
+
+```bash
+python -m torv3 -X POST --json '{"node":"n1"}' http://svc.onion/register
+python -m torv3 -X PUT -F job=7 -F note=done http://svc.onion/state
+python -m torv3 -X POST --file dump=results.bin http://svc.onion/upload
+python -m torv3 -X POST -d @payload.bin -H 'Content-Type: application/octet-stream' \
+    http://svc.onion/blob -o reply.bin -i
+```
+
+`-X/--method` defaults to `GET`. The body flags are `--json` (sent as
+`application/json`), `-d/--data` (raw bytes), `-F/--form NAME=VALUE` (repeatable)
+and `--file NAME=PATH` (repeatable upload; form fields switch to
+`multipart/form-data` when it is present). `--json`, `-d` and `-F`/`--file` are
+mutually exclusive apart from `-F` + `--file`. `--json` and `-d` accept `@FILE`
+to read a file and `-` to read stdin. `-H 'Name: value'` adds a request header
+and may be repeated.
+
+Raw TCP and DNS are exposed too. `--tcp HOST:PORT` opens a circuit stream,
+sends `-d` (or nothing) and prints every byte received until the peer closes or
+`--timeout` expires; `-o` writes those bytes to a file and `--max-bytes` caps
+them. `--resolve NAME` looks the name up through an exit relay, prints one
+address per line and may be repeated:
+
+```bash
+python -m torv3 --tcp example.com:80 -d $'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n' \
+    --allow-clearnet -o reply.bin
+python -m torv3 --tcp duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion:80 -d @request.bin -o reply.bin
+python -m torv3 --resolve example.com
+python -m torv3 --resolve example.com --resolve duckduckgo.com -o dns.txt
+```
+
+`--tcp` and `--resolve` replace the positional URL and reject the HTTP-only
+flags (`-X`, `--json`, `-F`, `--file`, `-H`); `-d` is the payload in `--tcp`
+mode. Both accept `--timeout`, `--cache` and `--allow-clearnet` (`--tcp`
+clearnet targets need the opt-in, `.onion` targets do not).
+
 ## API
 
 `TorClient.request(url, follow_redirects=False, *, allow_clearnet=False, timeout=45.0, max_bytes=8*1024*1024, max_redirects=5, client_auth_key=None)`
@@ -106,18 +144,18 @@ Returns:
 `fetch(url, ...)` is a one-shot wrapper that creates a client with the default
 cache.
 
-### POST, uploads and other methods
+### Every HTTP method, bodies and uploads
 
-`TorClient` only sends `GET`. `TorPostClient` is a subclass of it that reuses
+`TorClient` only sends `GET`. `TorHTTPClient` is a subclass of it that reuses
 the consensus, circuit, introduction and rendezvous code unchanged and adds a
 body-carrying request path with every HTTP verb, so registration, heartbeat,
 result-report and upload endpoints on an onion service work the same way `GET`
-does.
+does. The old name `TorPostClient` is kept as an alias.
 
 ```python
-from torv3 import TorPostClient
+from torv3 import TorHTTPClient
 
-client = TorPostClient.create()
+client = TorHTTPClient.create()
 
 # Registration / heartbeat / results: a JSON body.
 client.post("http://svc.onion/register", json={"node": "n1", "key": "..."}, timeout=90)
@@ -244,6 +282,12 @@ reports a transient or nontransient resolution failure.
 python -m unittest discover -s tests -v
 python tests/live_fetch.py      # network required; onion fetch is slow
 ```
+
+`tests/test_vectors.py` holds the protocol and crypto vectors,
+`tests/test_http_and_streams.py` covers request building, every verb, the
+HEAD/204 short-circuit, redirect rules, `TorSocket` and `RELAY_RESOLVED`
+parsing, and `tests/test_cli.py` covers the command-line flags; all of them run
+offline against fake circuits.
 
 The offline test vectors pass on CPython 3.12.8 with `cryptography` 50.0.2.
 Live measurements below were taken on CPython 3.14.7 with `cryptography` 50.0.2:
