@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import random
+import re
 import secrets
 import struct
 import time
@@ -26,7 +28,83 @@ from .errors import (
 )
 from .link import LinkSession
 from .onion import OnionV3, encode_lspecs
+from .stream import TorSocket, parse_resolve_response
 from .transport import CircuitStream, TLSStream
+
+
+DEFAULT_HEADERS: dict[str, str] = {
+    "user-agent": "torv3-python/1.0",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-encoding": "identity",
+    "connection": "close",
+}
+
+# Methods that carry a body even when it is empty (Content-Length: 0).
+BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def build_http_request(
+    method: str,
+    path: str,
+    authority: str,
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> bytes:
+    """Serialize one HTTP/1.0 request, optionally with a body.
+
+    ``TorClient`` only ever calls this with ``method="GET"``; subclasses that
+    send bodies (see :mod:`torv3.post`) reuse it through the same circuit
+    pipeline, so the circuit code stays identical for every method.
+    """
+    method = method.upper()
+    if not _TOKEN.fullmatch(method):
+        raise TorError(f"Invalid HTTP method: {method!r}")
+    if "\r" in path or "\n" in path:
+        raise TorError("Invalid control characters in URL path")
+
+    merged: dict[str, str] = {"host": authority}
+    merged.update(DEFAULT_HEADERS)
+    for name, value in (headers or {}).items():
+        name = str(name).strip().lower()
+        if not _TOKEN.fullmatch(name):
+            raise TorError(f"Invalid HTTP header name: {name!r}")
+        value = str(value).strip()
+        if "\r" in value or "\n" in value:
+            raise TorError(f"Invalid control characters in HTTP header {name!r}")
+        merged[name] = value
+
+    if "content-length" not in merged and (body or method in BODY_METHODS):
+        merged["content-length"] = str(len(body))
+
+    lines = [f"{method} {path} HTTP/1.0"]
+    lines.extend(f"{name}: {value}" for name, value in merged.items())
+    head = "\r\n".join(lines) + "\r\n\r\n"
+    try:
+        return head.encode("latin-1") + body
+    except UnicodeEncodeError as exc:
+        raise TorError("HTTP request contains characters outside Latin-1") from exc
+
+
+def _is_ipv6_literal(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
+
+
+def format_authority(host: str, port: int, default_port: int) -> str:
+    """Host header value; IPv6 literals must be bracketed (RFC 3986)."""
+    display = f"[{host}]" if _is_ipv6_literal(host) else host
+    return display + ("" if port == default_port else f":{port}")
+
+
+def format_url(scheme: str, host: str, port: int, default_port: int, path: str) -> str:
+    """Reassembled request URL, bracketing an IPv6 host."""
+    display = f"[{host}]" if _is_ipv6_literal(host) else host
+    suffix = "" if port == default_port else f":{port}"
+    return f"{scheme}://{display}{suffix}{path}"
 
 
 class GuardSet:
@@ -303,6 +381,9 @@ class TorClient:
         timeout: float,
         max_bytes: int,
         client_auth_key: str | bytes | None,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         parts = urlsplit(url)
         if not parts.hostname:
@@ -330,12 +411,23 @@ class TorClient:
                 tls=scheme == "https",
                 client_auth_key=client_auth_key,
                 max_bytes=max_bytes,
+                method=method,
+                body=body,
+                headers=headers,
             )
 
         if not allow_clearnet:
             raise TorError(f"Clearnet access is disabled: {host}")
         return self._request_clearnet(
-            host, port, path, timeout=timeout, tls=scheme == "https", max_bytes=max_bytes
+            host,
+            port,
+            path,
+            timeout=timeout,
+            tls=scheme == "https",
+            max_bytes=max_bytes,
+            method=method,
+            body=body,
+            headers=headers,
         )
 
     def _request_clearnet(
@@ -347,6 +439,9 @@ class TorClient:
         timeout: float,
         tls: bool,
         max_bytes: int,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         if not self.relays:
             self.bootstrap()
@@ -355,13 +450,21 @@ class TorClient:
         try:
             stream_id = circuit.begin_stream(host, port, timeout=timeout)
             response = self._http_exchange(
-                circuit, stream_id, host, port, path, timeout, max_bytes, tls
+                circuit,
+                stream_id,
+                host,
+                port,
+                path,
+                timeout,
+                max_bytes,
+                tls,
+                method=method,
+                body=body,
+                headers=headers,
             )
             default_port = 443 if tls else 80
-            response["url"] = (
-                f"{'https' if tls else 'http'}://{host}"
-                + ("" if port == default_port else f":{port}")
-                + path
+            response["url"] = format_url(
+                "https" if tls else "http", host, port, default_port, path
             )
             return response
         finally:
@@ -377,14 +480,57 @@ class TorClient:
         tls: bool,
         client_auth_key: str | bytes | None,
         max_bytes: int,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
+        onion = self._onion_for(host, client_auth_key)
+        rendezvous_circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
+
+        try:
+            stream_id = rendezvous_circuit.begin_stream(
+                onion.hostname(), port, timeout=timeout
+            )
+            response = self._http_exchange(
+                rendezvous_circuit,
+                stream_id,
+                host,
+                port,
+                path,
+                timeout,
+                max_bytes,
+                tls,
+                method=method,
+                body=body,
+                headers=headers,
+            )
+            default_port = 443 if tls else 80
+            response["url"] = format_url(
+                "https" if tls else "http", host, port, default_port, path
+            )
+            return response
+        finally:
+            if intro_circuit is not None:
+                intro_circuit.close()
+            rendezvous_circuit.close()
+
+    def _onion_for(self, host: str, client_auth_key: str | bytes | None) -> OnionV3:
         if not self.relays:
             self.bootstrap()
-
         onion = OnionV3(host, self.valid_after, self.period_length)
         if client_auth_key is not None:
             onion.set_client_auth_key(client_auth_key)
+        return onion
 
+    def _onion_rendezvous(
+        self, onion: OnionV3, timeout: float
+    ) -> tuple[Circuit, Circuit | None]:
+        """Fetch the descriptor, introduce, and establish a rendezvous.
+
+        Returns the rendezvous circuit with the end-to-end layer installed, plus
+        the introduction circuit (already used, safe to close).  HTTP and raw
+        TCP both call this before opening their stream.
+        """
         descriptor = self._fetch_onion_descriptor(onion, timeout)
         parsed = onion.decrypt_descriptor(descriptor)
 
@@ -392,13 +538,16 @@ class TorClient:
         accepted = self.descriptor_revisions.get(onion.blinded)
         if accepted is not None and revision < accepted:
             raise TorOnionError(
-                f"Descriptor revision {revision} for {host} is older than accepted revision {accepted}"
+                f"Descriptor revision {revision} for {onion.hostname()} is older than "
+                f"accepted revision {accepted}"
             )
         self.descriptor_revisions[onion.blinded] = revision
 
         intro_points = parsed["introduction_points"]
         if not intro_points:
-            raise TorOnionError(f"Descriptor for {host} lists no usable introduction points")
+            raise TorOnionError(
+                f"Descriptor for {onion.hostname()} lists no usable introduction points"
+            )
 
         rendezvous = self.pick_path(1, ("Fast", "Running"))[0]
         rendezvous_circuit = self._build_circuit_to(rendezvous)
@@ -462,31 +611,107 @@ class TorClient:
             rendezvous_circuit.add_rendezvous_layer(
                 keys["df"], keys["db"], keys["kf"], keys["kb"]
             )
-
-            stream_id = rendezvous_circuit.begin_stream(
-                onion.hostname(), port, timeout=timeout
-            )
-            response = self._http_exchange(
-                rendezvous_circuit,
-                stream_id,
-                host,
-                port,
-                path,
-                timeout,
-                max_bytes,
-                tls,
-            )
-            default_port = 443 if tls else 80
-            response["url"] = (
-                f"{'https' if tls else 'http'}://{host}"
-                + ("" if port == default_port else f":{port}")
-                + path
-            )
-            return response
-        finally:
+        except BaseException:
             if intro_circuit is not None:
                 intro_circuit.close()
             rendezvous_circuit.close()
+            raise
+
+        return rendezvous_circuit, intro_circuit
+
+    # -- raw streams --------------------------------------------------------
+
+    def connect(
+        self,
+        host: str,
+        port: int,
+        *,
+        allow_clearnet: bool = False,
+        timeout: float = 45.0,
+        client_auth_key: str | bytes | None = None,
+    ) -> TorSocket:
+        """Open a raw TCP stream to *host*:*port* through a Tor circuit.
+
+        For ``.onion`` hosts the descriptor, introduction and rendezvous steps
+        run first; clearnet hosts go through an ``Exit`` relay and need
+        ``allow_clearnet=True``.  The returned :class:`~torv3.stream.TorSocket`
+        owns its circuit and closes it with the socket.
+        """
+        host = (host or "").strip().lower()
+        if not host or "/" in host or any(
+            ord(char) <= 0x20 or ord(char) == 0x7F for char in host
+        ):
+            raise TorError(f"Invalid host: {host!r}")
+        if not isinstance(port, int) or not 0 < port < 65536:
+            raise TorError(f"Invalid port: {port!r}")
+
+        if host.endswith(".onion"):
+            onion = self._onion_for(host, client_auth_key)
+            circuit, intro_circuit = self._onion_rendezvous(onion, timeout)
+            try:
+                stream_id = circuit.begin_stream(
+                    onion.hostname(), port, timeout=timeout
+                )
+            except BaseException:
+                if intro_circuit is not None:
+                    intro_circuit.close()
+                circuit.close()
+                raise
+            if intro_circuit is not None:
+                intro_circuit.close()
+            return TorSocket(circuit, stream_id, host, port, timeout=timeout)
+
+        if not allow_clearnet:
+            raise TorError(f"Clearnet access is disabled: {host}")
+        if not self.relays:
+            self.bootstrap()
+        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
+        circuit = self._build_circuit_to(exit_relay)
+        try:
+            stream_id = circuit.begin_stream(host, port, timeout=timeout)
+        except BaseException:
+            circuit.close()
+            raise
+        return TorSocket(circuit, stream_id, host, port, timeout=timeout)
+
+    def resolve(self, hostname: str, *, timeout: float = 45.0) -> list[str]:
+        """Resolve *hostname* through an exit relay (``RELAY_RESOLVE``).
+
+        Tor relays forward TCP streams and hostname lookups only; datagram/UDP
+        streams are reserved for prop339 and are not implemented, so this is
+        the supported way to do name resolution without a local resolver.  An
+        ``in-addr.arpa`` name gives a reverse lookup.
+        """
+        hostname = (hostname or "").strip()
+        if not hostname or any(
+            ord(char) <= 0x20 or ord(char) == 0x7F for char in hostname
+        ):
+            raise TorError(f"Invalid hostname: {hostname!r}")
+        try:
+            encoded = hostname.encode("idna")
+        except UnicodeError:
+            encoded = hostname.encode("ascii", "ignore")
+
+        if not self.relays:
+            self.bootstrap()
+        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
+        circuit = self._build_circuit_to(exit_relay)
+        try:
+            stream_id = circuit.allocate_stream_id()
+            circuit.send_relay(
+                Commands.RELAY_RESOLVE,
+                stream_id,
+                encoded + b"\x00",
+                circuit.hop_count() - 1,
+            )
+            relay = circuit.wait_for_relay(Commands.RELAY_RESOLVED, timeout)
+            if relay[1] != stream_id:
+                raise TorError(
+                    f"RELAY_RESOLVED arrived on stream {relay[1]}, expected {stream_id}"
+                )
+            return parse_resolve_response(relay[2])
+        finally:
+            circuit.close()
 
     def _fetch_onion_descriptor(self, onion: OnionV3, timeout: float) -> bytes:
         errors: list[str] = []
@@ -628,17 +853,16 @@ class TorClient:
         timeout: float,
         max_bytes: int,
         tls: bool,
+        *,
+        method: str = "GET",
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
     ) -> dict:
         default_port = 443 if tls else 80
-        authority = host + ("" if port == default_port else f":{port}")
-        request = (
-            f"GET {path} HTTP/1.0\r\n"
-            f"Host: {authority}\r\n"
-            "User-Agent: torv3-python/1.0\r\n"
-            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-            "Accept-Encoding: identity\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode()
+        authority = format_authority(host, port, default_port)
+        request = build_http_request(
+            method, path, authority, body=body, headers=headers
+        )
 
         stream = CircuitStream(circuit, stream_id)
         tls_stream: TLSStream | None = None
@@ -673,8 +897,16 @@ class TorClient:
             if not headers_parsed and b"\r\n\r\n" in raw:
                 headers_parsed = True
                 response = parse_http_response(bytes(raw))
+                # HEAD carries no body, and 204/304 never do: stop at the headers
+                # instead of waiting for bytes that will never arrive.
+                if method.upper() == "HEAD" or response["status"] in (204, 304):
+                    break
                 length_header = (response["headers"].get("content-length") or [None])[0]
-                content_length = int(length_header) if length_header is not None else None
+                content_length = (
+                    int(length_header)
+                    if length_header is not None and str(length_header).strip().isdigit()
+                    else None
+                )
                 encoding = (response["headers"].get("transfer-encoding") or [""])[0]
                 chunked = "chunked" in encoding.lower()
 
@@ -697,10 +929,12 @@ def link_specifiers_for(relay: RelayInfo) -> list[dict]:
         import ipaddress
 
         address = ipaddress.ip_address(relay.address)
-        if address.version == 4:
-            specs.append(
-                {"type": 0x00, "data": address.packed + struct.pack(">H", relay.or_port)}
-            )
+        # 0x00 is TLS-over-TCP with an IPv4 address, 0x04 the IPv6 equivalent;
+        # this mirrors the specifier types Circuit.extend already emits.
+        spec_type = 0x00 if address.version == 4 else 0x04
+        specs.append(
+            {"type": spec_type, "data": address.packed + struct.pack(">H", relay.or_port)}
+        )
     except ValueError:
         pass
     specs.append({"type": 0x02, "data": relay.identity_digest})

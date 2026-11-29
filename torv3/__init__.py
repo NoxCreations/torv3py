@@ -13,9 +13,14 @@ from .errors import (
     TorStreamError,
 )
 from .onion import OnionV3, encode_address, parse_address
+from .post import TorHTTPClient, TorPostClient
+from .stream import TorSocket
 
 __all__ = [
     "TorClient",
+    "TorHTTPClient",
+    "TorPostClient",
+    "TorSocket",
     "GuardSet",
     "fetch",
     "OnionV3",
