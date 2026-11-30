@@ -9,9 +9,10 @@ A bridge line is what a user is handed instead of a consensus entry::
 
 This module parses either form, keeps the transport parameters, and opens a
 byte stream to the bridge's ORPort.  Only transports implemented inside this
-package are accepted: today that is ``direct`` (a plain TCP bridge) and
-``snowflake``, whose WebRTC stack lives in :mod:`torv3.snowflake`.  Requiring
-an external binary (obfs4proxy, snowy) is deliberately not supported.
+package are accepted: ``direct`` (a plain TCP bridge), ``snowflake``, whose
+WebRTC stack lives in :mod:`torv3.snowflake`, and ``webtunnel``, whose TLS and
+raw-byte HTTP Upgrade client lives in :mod:`torv3.webtunnel`.  Requiring an
+external binary (obfs4proxy, snowy) is deliberately not supported.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 
 from .errors import TorError
 from .transport import SocketStream
+from .webtunnel import normalize_webtunnel_url
 
 DEFAULT_SNOWFLAKE_BROKER = "https://snowflake-broker.torproject.net/"
 DEFAULT_SNOWFLAKE_ICE = (
@@ -100,6 +102,10 @@ class BridgeLine:
     def broker_url(self) -> str:
         return self.params.get("url") or DEFAULT_SNOWFLAKE_BROKER
 
+    def webtunnel_url(self) -> str:
+        """Return the validated HTTPS URL for a WebTunnel bridge."""
+        return normalize_webtunnel_url(self.params.get("url", ""))
+
     def __str__(self) -> str:
         return self.raw or f"{self.method} {self.endpoint} {self.fingerprint or ''}".strip()
 
@@ -147,6 +153,15 @@ def parse_bridge_line(line: str) -> BridgeLine:
         fingerprint = normalize_fingerprint(params.pop("fingerprint", None))
     else:
         params.pop("fingerprint", None)
+
+    if transport == "webtunnel":
+        if fingerprint is None:
+            raise TorError("WebTunnel bridge lines need a 40-hex fingerprint")
+        try:
+            params["url"] = normalize_webtunnel_url(params.get("url", ""))
+        except TorError as exc:
+            raise TorError(f"Invalid WebTunnel bridge line: {exc}") from exc
+
     return BridgeLine(
         transport=transport,
         address=address,
@@ -221,11 +236,18 @@ def default_snowflake_bridge() -> BridgeLine:
     )
 
 
-def bridge_stream(bridge: BridgeLine, timeout: float = 30.0):
+def bridge_stream(
+    bridge: BridgeLine,
+    timeout: float = 30.0,
+    *,
+    ssl_context=None,
+):
     """Open a byte stream to the bridge's ORPort through its transport.
 
     The returned object has ``write``/``read_available``/``close``, the same
     interface the TLS link layer uses for a plain socket or a circuit stream.
+    ``ssl_context`` is primarily for a loopback test; production WebTunnel
+    uses the system trust store.
     """
     method = bridge.method
     if method == "direct":
@@ -240,16 +262,23 @@ def bridge_stream(bridge: BridgeLine, timeout: float = 30.0):
         return SocketStream(sock)
 
     if method == "snowflake":
-        from .snowflake import SnowflakeStream
+        from .snowflake_tunnel import SnowflakeTunnel
 
-        return SnowflakeStream(
+        return SnowflakeTunnel(
             broker_url=bridge.broker_url(),
             fingerprint=bridge.fingerprint,
             ice_servers=bridge.ice_servers(),
             timeout=timeout,
         )
 
+    if method == "webtunnel":
+        from .webtunnel import webtunnel_stream
+
+        return webtunnel_stream(
+            bridge, timeout=timeout, ssl_context=ssl_context
+        )
+
     raise TorError(
         f"Bridge transport {method!r} is not embedded; this client only runs "
-        "transports implemented in Python (direct, snowflake)"
+        "transports implemented in Python (direct, snowflake, webtunnel)"
     )

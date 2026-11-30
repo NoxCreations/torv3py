@@ -11,6 +11,7 @@ import secrets
 import struct
 import threading
 import time
+from typing import Protocol
 
 from .cells import Cell, Commands, RelayCell
 from .crypto import (
@@ -22,7 +23,6 @@ from .crypto import (
 )
 from .directory import RelayInfo
 from .errors import TorError, TorProtocolError, TorStreamError
-from .link import LinkSession
 
 
 def _locked(method):
@@ -115,8 +115,16 @@ class CircuitLayer:
         return self.last_forward_digest[: self.SENDME_TAG_LEN]
 
 
+class CircuitLink(Protocol):
+    def send_cell(self, cell: Cell) -> None: ...
+
+    def read_cell(self, timeout: float) -> Cell: ...
+
+    def close(self) -> None: ...
+
+
 class Circuit:
-    def __init__(self, link: LinkSession, circuit_id: int) -> None:
+    def __init__(self, link: CircuitLink, circuit_id: int) -> None:
         self.link = link
         self.circuit_id = circuit_id
         self.layers: list[CircuitLayer] = []
@@ -149,7 +157,7 @@ class Circuit:
     @classmethod
     def create(
         cls,
-        link: LinkSession,
+        link: CircuitLink,
         first_hop: RelayInfo,
         circuit_id: int | None = None,
         timeout: float = 20.0,
@@ -159,7 +167,10 @@ class Circuit:
 
         circuit = cls(link, circuit_id if circuit_id is not None else random_circuit_id())
         private, public = x25519_generate()
-        skin = ntor_onion_skin(first_hop.identity_digest, first_hop.ntor_onion_key, public)
+        onion_key = first_hop.ntor_onion_key
+        if onion_key is None:
+            raise TorProtocolError("First hop is missing an ntor onion key")
+        skin = ntor_onion_skin(first_hop.identity_digest, onion_key, public)
         payload = struct.pack(">HH", Commands.NTOR_HTYPE, len(skin)) + skin
         link.send_cell(Cell.fixed(circuit.circuit_id, Commands.CREATE2, payload))
 
@@ -174,7 +185,7 @@ class Circuit:
         auth = cell.payload[34:66]
         keys = ntor_client_keys(
             first_hop.identity_digest,
-            first_hop.ntor_onion_key,
+            onion_key,
             private,
             public,
             server_public,
@@ -188,7 +199,7 @@ class Circuit:
     @classmethod
     def create_fast(
         cls,
-        link: LinkSession,
+        link: CircuitLink,
         first_hop: RelayInfo,
         circuit_id: int | None = None,
         timeout: float = 20.0,
@@ -225,7 +236,10 @@ class Circuit:
             raise TorProtocolError("RELAY_EARLY limit reached on this circuit")
 
         private, public = x25519_generate()
-        handshake = ntor_onion_skin(hop.identity_digest, hop.ntor_onion_key, public)
+        onion_key = hop.ntor_onion_key
+        if onion_key is None:
+            raise TorProtocolError(f"Cannot extend to {hop.nickname}: missing ntor key")
+        handshake = ntor_onion_skin(hop.identity_digest, onion_key, public)
 
         specs = b""
         try:
@@ -263,7 +277,7 @@ class Circuit:
         auth = data[34:66]
         keys = ntor_client_keys(
             hop.identity_digest,
-            hop.ntor_onion_key,
+            onion_key,
             private,
             public,
             server_public,
@@ -297,7 +311,7 @@ class Circuit:
             raise TorError("Circuit is closed")
         length = size if size is not None else random.randint(1, Commands.PAYLOAD_LEN - 1)
         body = secrets.token_bytes(length)
-        self.link.send_cell(Cell.variable(self.circuit_id, Commands.VPADDING, body))
+        self.link.send_cell(Cell.make_variable(self.circuit_id, Commands.VPADDING, body))
 
     def _maybe_pad(self) -> None:
         if not self.padding or self.closed:

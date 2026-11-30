@@ -12,8 +12,12 @@ It fetches normal HTTP/HTTPS URLs through a three-hop exit circuit and v3
 - Python 3.12+ (tested on 3.12.8)
 - [`cryptography`](https://pypi.org/project/cryptography/) (X25519, Ed25519
   verification, AES-CTR, RSA verification)
-- [`aiortc`](https://pypi.org/project/aiortc/) (optional) for the embedded
+- [`aiortc`](https://pypi.org/project/aiortc/) and
+  [`kcp`](https://pypi.org/project/kcp/) (optional) for the embedded
   Snowflake transport. No pluggable-transport binary is required or launched.
+- [`requests`](https://pypi.org/project/requests/) (optional) for the
+  `requests.Session` adapter; the `urllib` opener needs only the standard
+  library.
 
 Install with [uv](https://docs.astral.sh/uv/) (the interpreter is pinned to
 3.12.8 in `.python-version`, so `uv` picks it up automatically):
@@ -23,6 +27,7 @@ cd torv3py
 uv venv                  # CPython 3.12.8
 uv pip install -e .
 uv pip install -e '.[snowflake]'   # optional embedded Snowflake support
+uv pip install -e '.[requests]'    # optional requests.Session adapter
 ```
 
 Or with a plain venv and pip:
@@ -120,6 +125,12 @@ clearnet targets need the opt-in, `.onion` targets do not).
 
 ### Circuit reuse and isolation
 
+After bootstrap the client starts one background generic exit-circuit build.
+The next unkeyed clearnet request can take that warm circuit; explicit
+isolation keys and onion requests never do, so keyed isolation is unchanged.
+A controlled local-Snowflake run measured a cold request at 7.30 s and the
+warm prebuilt request at 1.24 s.
+
 Building a 3-hop circuit costs seconds, so circuits and their HTTP streams are
 reused: a second request to the same destination skips both the build and the
 `RELAY_BEGIN` round trip. Reuse is keyed by an isolation string that defaults
@@ -189,6 +200,16 @@ python -m torv3 --snowflake https://example.com/ --allow-clearnet
 python -m torv3 --bridge 'Bridge 192.0.2.10:443 4C17FB532E20B2A8AC199441ECD2B0177B39E4B1' \
     --allow-clearnet https://example.com/
 python -m torv3 --bridges ~/.config/torv3/bridges.txt --allow-clearnet https://example.com/
+# WebTunnel directly, or as a fallback after a Snowflake failure
+python -m torv3 --bridge 'webtunnel 192.0.2.10:443 4C17FB532E20B2A8AC199441ECD2B0177B39E4B1 url=https://example.com/secret' \
+    --allow-clearnet https://example.com/
+python -m torv3 --snowflake \
+    --bridge 'webtunnel 192.0.2.10:443 4C17FB532E20B2A8AC199441ECD2B0177B39E4B1 url=https://example.com/secret' \
+    --allow-clearnet https://example.com/
+# discover a current WebTunnel line when none was supplied
+python -m torv3 --discover-webtunnel https://example.com/ --allow-clearnet
+python -m torv3 --discover-webtunnel --bridge-source moat \
+    https://example.com/ --allow-clearnet
 ```
 
 `--bridge` may be repeated and `--bridges FILE` reads one line per bridge
@@ -204,13 +225,55 @@ direct path still works.
 Supported transports are the ones implemented in Python:
 
 * `direct` / no transport name - a plain TCP bridge.
-* `snowflake` - WebRTC through the Snowflake broker (`aiortc`); the broker
-exchange follows the Snowflake client protocol and the data channel becomes a
-byte stream for the Tor link protocol. WebRTC needs UDP egress and a working
-STUN path; if the network blocks UDP, the connection cannot be established.
+* `snowflake` - WebRTC through the Snowflake broker (`aiortc`), then the
+  current Turbo Tunnel session: the required token and client ID, encapsulated
+  KCP packets, and the smux stream used for the Tor link protocol. WebRTC needs
+  UDP egress and a working STUN path; if the network blocks UDP, the connection
+  cannot be established.
+* `webtunnel` - TLS and a WebSocket-style HTTP/1.1 Upgrade to a secret HTTPS
+  URL. After the `101 Switching Protocols` response the connection carries raw
+  Tor link bytes, not WebSocket frames. The URL host is the fronting web
+  server; the bridge-line fingerprint authenticates the Tor bridge, while the
+  web server certificate is checked normally against the system trust store.
+  This transport uses TCP/443 and the standard library, so it works on
+  UDP-blocked networks and needs no external binary.
+
+When a WebTunnel bridge is configured together with Snowflake, Snowflake is
+preferred and WebTunnel is retried automatically if the WebRTC data path fails.
+The failed Snowflake bridge is skipped for the rest of that client instance.
+
+`--discover-webtunnel` fetches one current WebTunnel line from Tor's bridge
+distributors when no `--bridge` or `--bridges` line was supplied. It tries the
+Moat Circumvention Settings endpoint first (`--bridge-source moat` forces it),
+then the HTTPS BridgeDB page (`--bridge-source bridgedb`), and reports both
+sources if neither returns a usable line. `--discovery-timeout SECONDS` bounds
+the request. Discovery is a direct HTTPS connection to
+`bridges.torproject.org`, so it only helps if that host is reachable; otherwise
+the error names the failed source and the client creates no partial bridge
+configuration. Explicit bridge lines always win, and discovered lines are used
+in memory only: they are not written to the repo, a cache, or logs. A real
+WebTunnel bridge line is a secret; `tests/live_webtunnel.py` runs only
+when `TORV3_WEBTUNNEL_BRIDGE` contains one. To exercise discovery and a full
+`example.com` fetch without a supplied line, opt in explicitly:
+
+```bash
+TORV3_LIVE_WEBTUNNEL_DISCOVERY=1 python tests/live_webtunnel_discovery.py
+TORV3_LIVE_WEBTUNNEL_DISCOVERY=1 TORV3_BRIDGE_DISCOVERY_SOURCE=moat \
+    python tests/live_webtunnel_discovery.py
+```
+
+The live discovery script uses a temporary cache, never prints a bridge line,
+and prints `SKIP`/exits 0 when the bridge distributors or Tor network are
+unreachable.
 
 ```python
-from torv3 import BridgeLine, TorClient, parse_bridge_line
+from torv3 import TorClient, discover_webtunnel_bridges
+
+bridge = discover_webtunnel_bridges("auto", timeout=15)[0]
+client = TorClient.create(bridges=[bridge])
+
+# Or supply a bridge line yourself:
+from torv3 import BridgeLine, parse_bridge_line
 
 client = TorClient.create(bridges=[parse_bridge_line(
     'Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 '
@@ -222,6 +285,18 @@ Other transports (for example `obfs4`) are refused with an explanatory error:
 they require an external `obfs4proxy` binary, which this client deliberately
 does not run. Bridge lines and their fingerprints are secrets; keep the file
 mode private when using `--bridges`.
+
+The bridge descriptor, authority certificates, consensus and microdescriptors
+all travel over one persistent bridge connection and one `CREATE_FAST`
+circuit. Data circuits also share a per-bridge link through a cell router, so
+two concurrent circuits do not open two Snowflake/WebTunnel transports. A
+failed bridge is excluded, its verified descriptor is dropped from
+`bridges.json`, and the circuit is retried on the next configured bridge.
+Descriptors expire after six hours and are fetched again after a bridge
+rejection. A descriptor that verifies is cached in `bridges.json` next to the
+consensus cache, so restarting a client with the same bridge line does not
+fetch it again. Directory documents are re-verified when loaded; the
+transport/circuit is only opened when a document actually needs to be fetched.
 
 ### Consensus diffs and HSDir spread
 
@@ -238,7 +313,10 @@ concurrently. An answer only counts once its signature, MACs and introduction
 points validate, so a slow or hostile HSDir cannot replace a good descriptor;
 answers older than a revision already accepted are skipped, and the first valid
 answer ends the search. The HSDirs' microdescriptors are fetched in one batch
-before their circuits are built.
+before their circuits are built. Verified public descriptors are cached in
+memory and in `onions.json` beside the consensus; a descriptor read back from
+disk is decrypted and signature-checked again before use. Client-auth
+descriptors stay in memory only and are never written to disk.
 
 ## API
 
@@ -301,6 +379,52 @@ also for a compressed body, where `Content-Length` counts compressed bytes while
 
 CLI: `-o FILE` streams a `GET` to `FILE` instead of buffering, `--resume`
 continues an interrupted download, and `-v` prints MiB progress.
+
+### `requests` and `urllib`
+
+Use a `TorClient` as a normal `requests` transport. The adapter maps timeouts,
+`urllib3`-style connection failures, and redirect/cookie handling onto the
+host library; the client's circuit pool and onion paths are used unchanged.
+
+```python
+import requests
+from torv3 import TorClient
+from torv3.adapters import TorAdapter
+
+client = TorClient.create()
+session = requests.Session()
+session.mount("http://", TorAdapter(client))
+session.mount("https://", TorAdapter(client))
+
+response = session.get(
+    "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/"
+)
+print(response.status_code, len(response.content))
+```
+
+Clearnet is allowed by default in the adapter (the adapter replaces a proxy;
+pass `allow_clearnet=False` to restrict it to onion services). Redirects are
+returned to `requests` and followed by the session, so its redirect history,
+cookies and `response.url` behave normally. Bodies are read lazily: with
+`stream=True`, `iter_content()`, `response.raw.read()` and early `close()` all
+work without buffering the whole download. A decoded `Content-Encoding` is
+removed from the visible headers, along with the compressed `Content-Length`.
+
+For `urllib`, build an opener with the same client:
+
+```python
+from torv3.adapters import build_tor_opener
+
+opener = build_tor_opener(TorClient.create())
+with opener.open("https://example.com/", timeout=30) as response:
+    print(response.status, response.read()[:100])
+```
+
+The opener uses the normal `urllib` redirect and cookie processors. Network
+failures surface as `urllib.error.URLError` and non-2xx statuses as
+`urllib.error.HTTPError`, matching the standard library. The `requests` half
+needs `pip install 'torv3[requests]'`; the `urllib` half is standard-library
+only and streams from the same raw reader.
 
 ### Concurrent batch fetches
 
@@ -429,7 +553,9 @@ reports a transient or nontransient resolution failure.
    microdescriptors are fetched lazily for the few relays a circuit actually
    uses; the first onion lookup preloads the HSDir microdescriptors once and
    keeps them beside the consensus cache. Onion descriptors are fetched from
-   several HSDirs concurrently and only accepted once they decrypt and verify.
+   several HSDirs concurrently and only accepted once they decrypt and verify;
+   public descriptors are cached on disk and re-verified when a later client
+   loads them.
 2. Builds a TLS link to an entry guard, negotiates link protocol 4, checks the
    relay's link certificate against its consensus ed25519 identity, and sends
    `NETINFO`.
@@ -456,7 +582,8 @@ reports a transient or nontransient resolution failure.
   that did not ask for one.
 - The cache stores raw signed documents and re-verifies them on every load.
   Consensus diffs are only applied when their from/to SHA3-256 digests match.
-- Response bodies are buffered in memory and capped by `max_bytes`.
+- `request()` buffers a response in memory and caps it with `max_bytes`;
+  `open()`/the adapters stream it and enforce the same cap incrementally.
 - HTTPS to clearnet destinations uses the system CA store. Onion HTTPS uses
   the onion address as the authentication root, matching Tor Browser.
 - This is a client, not an anonymity guarantee: traffic analysis, malicious
@@ -467,7 +594,20 @@ reports a transient or nontransient resolution failure.
 ```bash
 python -m unittest discover -s tests -v
 python tests/live_fetch.py      # network required; onion fetch is slow
+TORV3_LIVE_SWEEP=1 python tests/live_sweep.py   # full API/CLI/SOCKS sweep
+TORV3_LIVE_SNOWFLAKE=1 python tests/live_snowflake.py
 ```
+
+`tests/test_snowflake_loopback.py` runs a real `aiortc` broker/proxy loopback
+over local UDP and exercises the raw `SnowflakeStream` data channel; it skips
+when `aiortc` is absent or loopback UDP is unavailable. The opt-in Snowflake
+live check needs outbound UDP and a UDP-capable runner; without one it exits
+cleanly with `SKIP`, and its WebRTC timeout reports the ICE state and whether
+local candidates were gathered instead of a generic timeout. A live run on a
+UDP-capable CentOS host, with a local Snowflake proxy, returned
+`HTTP 200 (577 bytes)` through the bridge. The managed cloud VM used for the
+rest of the testing cannot bind or send UDP (`PermissionError`), so it cannot
+run a remote Snowflake proxy or client.
 
 `tests/test_vectors.py` holds the protocol and crypto vectors,
 `tests/test_http_and_streams.py` covers request building, every verb, the
@@ -475,15 +615,26 @@ HEAD/204 short-circuit, redirect rules, `TorSocket` and `RELAY_RESOLVED`
 parsing, and `tests/test_cli.py` covers the command-line flags; all of them run
 offline against fake circuits.
 
-The offline test vectors pass on CPython 3.12.8 with `cryptography` 50.0.2.
+The offline suite is 367 tests and passes on CPython 3.12.8 with `cryptography`
+50.0.2 (`requests` 2.34.2 is installed for the adapter tests). CI runs `ruff`
+over `torv3`, `tests` and `fuzz`, and `mypy` over `torv3`;
+`.github/workflows/ci.yml` runs the offline suite, lint/type checks and a short
+Atheris campaign, `.github/workflows/fuzz.yml` runs a longer weekly campaign,
+and `.github/workflows/live.yml` runs the live checks nightly with retries. The
+fuzz harness is in `fuzz/fuzz_parsers.py` (`--smoke` needs no Atheris).
 Live measurements below were taken on CPython 3.12.8: cold consensus bootstrap
 3.3 s, a `304` refresh 1.2 s, clearnet `example.com` HTTP 200, and the
 DuckDuckGo v3 onion HTTP 200 (224,949 bytes) in 41.6 s. Using an ordinary
 reachable relay as a bridge, the descriptor was fetched and verified in 1.6 s,
-the consensus was bootstrapped through it in 7.6 s, and `example.com` returned
-HTTP 200 through it. The Snowflake broker exchange was exercised live, but the
-build environment blocks UDP, so its WebRTC data channel could not connect
-there.
+all four directory documents shared one bridge session, the consensus was
+bootstrapped through it in 4.5 s, and `example.com` returned HTTP 200 through
+it. A restarted client loaded the cached descriptor in 1 ms without opening a
+connection. The Snowflake broker exchange and full Turbo Tunnel were exercised live from a
+UDP-capable CentOS host with a local Snowflake proxy: the bridge carried
+`example.com` with HTTP 200 (577 bytes). The cloud build environment blocks
+UDP, so a remote Snowflake proxy cannot run there.
+The `requests` adapter returned 200/577 bytes in 5.4 s and the urllib adapter
+200/577 bytes in 0.3 s through live exit circuits.
 
 ## Circuit pool and SOCKS from Python
 

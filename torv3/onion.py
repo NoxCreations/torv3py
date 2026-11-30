@@ -14,7 +14,6 @@ import secrets
 import struct
 import time
 
-from .cells import Commands
 from .certs import cert_key, parse_ed25519_cert
 from .circuit import Circuit
 from .crypto import (
@@ -35,6 +34,10 @@ T_HSMAC = PROTOID + b":hs_mac"
 M_HSEXPAND = PROTOID + b":hs_key_expand"
 PERIOD_LENGTH_MINUTES = 1440
 MAX_DESCRIPTOR_BYTES = 65536
+MAX_INTRO_POINTS = 64
+MAX_INTRO_LINES = 4_096
+MAX_CERT_TEXT_BYTES = 8 * 1024
+MAX_LINK_SPECIFIERS = 16
 BLIND_STRING = b"Derive temporary signing key\x00"
 # Decimal coordinates of the Ed25519 base point, as tor's hs_common.c uses.
 ED25519_BASEPOINT = (
@@ -207,6 +210,8 @@ class OnionV3:
         return response["body"]
 
     def decrypt_descriptor(self, descriptor: bytes, cookie: bytes = b"") -> dict:
+        if len(descriptor) > MAX_DESCRIPTOR_BYTES:
+            raise TorOnionError("Onion descriptor exceeded the size limit")
         text = descriptor.decode("latin-1")
         if "hs-descriptor 3" not in text:
             raise TorOnionError("Not a version 3 hidden service descriptor")
@@ -227,6 +232,7 @@ class OnionV3:
         lifetime = re.search(r"^descriptor-lifetime (\d+)$", outer, re.M)
         if lifetime and not 30 <= int(lifetime.group(1)) <= 720:
             raise TorOnionError("Descriptor lifetime is outside the permitted 30..720 minutes")
+        lifetime_minutes = int(lifetime.group(1)) if lifetime else 0
 
         if not cookie and self.client_auth_key is not None:
             cookie = self._client_descriptor_cookie(outer) or b""
@@ -253,6 +259,7 @@ class OnionV3:
 
         return {
             "revision": revision,
+            "lifetime": lifetime_minutes,
             "plaintext": plaintext,
             "introduction_points": points,
             "descriptor": descriptor,
@@ -476,16 +483,25 @@ def intro_auth_required(plaintext: str) -> bool:
 
 
 def parse_intro_points(plaintext: str) -> list[dict]:
+    if len(plaintext) > MAX_DESCRIPTOR_BYTES:
+        raise TorOnionError("Introduction-point list exceeded the size limit")
     points: list[dict] = []
     current: dict | None = None
     cert_field: str | None = None
     cert_buffer = ""
+    lines = plaintext.splitlines()
+    if len(lines) > MAX_INTRO_LINES:
+        raise TorOnionError("Introduction-point list has too many lines")
 
-    for raw_line in plaintext.splitlines():
+    for raw_line in lines:
         line = raw_line.rstrip("\r\n")
+        if len(line) > MAX_CERT_TEXT_BYTES:
+            raise TorOnionError("Introduction-point line is too long")
 
         if cert_field is not None:
             cert_buffer += line + "\n"
+            if len(cert_buffer) > MAX_CERT_TEXT_BYTES:
+                raise TorOnionError("Introduction-point certificate is too large")
             if line.startswith("-----END ED25519 CERT-----"):
                 if cert_field == "auth-key" and current is not None:
                     try:
@@ -497,6 +513,8 @@ def parse_intro_points(plaintext: str) -> list[dict]:
             continue
 
         if line.startswith("introduction-point "):
+            if len(points) >= MAX_INTRO_POINTS:
+                raise TorOnionError("Descriptor has too many introduction points")
             if current is not None:
                 points.append(current)
             current = {
@@ -554,6 +572,8 @@ def parse_lspecs(encoded: str) -> list[dict]:
         raise TorOnionError("Malformed link specifier blob")
 
     count = raw[0]
+    if count > MAX_LINK_SPECIFIERS:
+        raise TorOnionError("Too many link specifiers")
     specs: list[dict] = []
     offset = 1
     for _ in range(count):

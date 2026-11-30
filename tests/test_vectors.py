@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import struct
 import unittest
 
 from torv3.cells import Cell, Commands, RelayCell

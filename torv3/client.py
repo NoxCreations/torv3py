@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
 import os
-import random
 import re
 import secrets
 import struct
@@ -15,13 +16,15 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from typing import Self
 from urllib.parse import urljoin, urlsplit
 
+from .bridge_session import BridgeSession
 from .bridges import BridgeLine, bridge_stream, normalize_bridges
 from .cells import Commands
-from .circuit import Circuit
+from .circuit import Circuit, random_circuit_id
 from .decoding import CookieJar as CookieJar
-from .decoding import CookieJar, accepted_encodings, decode_content, decode_text
+from .decoding import accepted_encodings, decode_content, decode_text
 from .directory import (
     DirectoryFetcher,
     RelayInfo,
@@ -36,17 +39,26 @@ from .errors import (
     TorStreamError,
 )
 from .link import LinkSession
-from .onion import OnionV3, encode_lspecs
+from .onion import OnionV3
 from .pool import Channel, CircuitPool
-from .streaming import StreamedResponse
+from .shared_link import SharedLink
 from .stream import (
     TorSocket,
     describe_reason,
     is_retryable,
     parse_resolve_response,
 )
+from .streaming import StreamedResponse
 from .transport import CircuitStream, TLSStream
 
+BRIDGE_CACHE_VERSION = 1
+ONION_CACHE_VERSION = 1
+# Bridge descriptors change as bridges rotate keys; a restart within a day may
+# reuse the verified descriptor, after that it is fetched again.
+BRIDGE_DESCRIPTOR_TTL = 6 * 3600
+# A verified onion descriptor stays usable for its advertised lifetime, with a
+# conservative default when an older descriptor omits that field.
+ONION_DESCRIPTOR_TTL = 60 * 60
 
 DEFAULT_HEADERS: dict[str, str] = {
     "user-agent": "torv3-python/1.0",
@@ -300,6 +312,25 @@ class TorClient:
         self.bridges = normalize_bridges(bridges)
         self._bridge_relays: dict[str, tuple[RelayInfo, BridgeLine]] = {}
         self._bridge_lock = threading.RLock()
+        self._bridge_failures: set[str] = set()
+        self._bridge_failure_counts: dict[str, int] = {}
+        self._bridge_sessions: dict[str, BridgeSession] = {}
+        self._bridge_sessions_lock = threading.RLock()
+        self._bridge_links: dict[str, SharedLink] = {}
+        self._bridge_links_lock = threading.RLock()
+        self._bridge_cache_lock = threading.RLock()
+        self._prebuilt_channel: Channel | None = None
+        self._prebuild_started = False
+        self._prebuild_lock = threading.RLock()
+        self._prebuild_done = threading.Event()
+        self._closed = False
+        self.bridge_cache_file = (
+            os.path.join(
+                os.path.dirname(os.path.abspath(cache_file)), "bridges.json"
+            )
+            if cache_file
+            else None
+        )
         self.bridge_notes: list[str] = []
         self.directory = DirectoryFetcher(cache_file, fetcher=self._fetch_directory)
         if guard_file is None and cache_file:
@@ -313,6 +344,17 @@ class TorClient:
         self.valid_after: int | None = None
         self.path_length = 3
         self.descriptor_revisions: dict[bytes, int] = {}
+        self._onion_lock = threading.RLock()
+        self._onion_descriptors: dict[tuple[bytes, bytes | None], dict] = {}
+        self.onion_cache_file = (
+            os.path.join(
+                os.path.dirname(os.path.abspath(cache_file)), "onions.json"
+            )
+            if cache_file
+            else None
+        )
+        self._onion_cache_lock = threading.RLock()
+        self._onion_cache: dict[str, dict] = self._read_onion_cache()
         self._hsdir_identities_loaded = False
         self.pool = (
             CircuitPool(idle_timeout=circuit_idle_timeout, max_age=circuit_max_age)
@@ -341,7 +383,7 @@ class TorClient:
         use_cookies: bool = True,
         cookies: CookieJar | None = None,
         bridges=None,
-    ) -> "TorClient":
+    ) -> Self:
         return cls(
             cache_file if cache_file is not None else _default_cache_file(),
             guard_file,
@@ -358,6 +400,23 @@ class TorClient:
         for connection in self._http_cache.values():
             connection.close()
         self._http_cache.clear()
+        with self._bridge_sessions_lock:
+            sessions = list(self._bridge_sessions.values())
+            self._bridge_sessions.clear()
+        for session in sessions:
+            session.close()
+        with self._bridge_links_lock:
+            links = list(self._bridge_links.values())
+            self._bridge_links.clear()
+        for link in links:
+            link.close()
+        with self._prebuild_lock:
+            self._closed = True
+            prebuilt, self._prebuilt_channel = self._prebuilt_channel, None
+        if prebuilt is not None:
+            prebuilt.close()
+        with self._onion_lock:
+            self._onion_descriptors.clear()
         if self.pool is not None:
             self.pool.close()
 
@@ -391,13 +450,13 @@ class TorClient:
         return self.pool.acquire(key, factory)
 
     def _channel_failed(self, channel: Channel) -> None:
-        if self.pool is None:
+        if self.pool is None or not channel.key:
             channel.close()
         else:
             self.pool.discard(channel)
 
     def _release_channel(self, channel: Channel) -> None:
-        if self.pool is None:
+        if self.pool is None or not channel.key:
             channel.close()
         else:
             self.pool.release(channel)
@@ -464,6 +523,62 @@ class TorClient:
         exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
         with self._phase("circuit"):
             return Channel(self._build_circuit_to(exit_relay))
+
+    def _schedule_prebuild(self) -> None:
+        """Warm one generic exit circuit after bootstrap, off the request path."""
+        if self.pool is None or not self.relays:
+            self._prebuild_done.set()
+            return
+        with self._prebuild_lock:
+            if self._closed:
+                self._prebuild_done.set()
+                return
+            if self._prebuild_started:
+                return
+            self._prebuild_started = True
+        threading.Thread(
+            target=self._prebuild_worker,
+            name="torv3-prebuild",
+            daemon=True,
+        ).start()
+
+    def _prebuild_worker(self) -> None:
+        started = time.monotonic()
+        try:
+            try:
+                channel = self._build_any_exit_channel()
+            except BaseException:  # noqa: BLE001 - prebuild is best effort
+                return
+            with self._prebuild_lock:
+                if self._closed:
+                    channel.close()
+                    return
+                previous, self._prebuilt_channel = self._prebuilt_channel, channel
+            if previous is not None:
+                previous.close()
+        finally:
+            self.timings["prebuild"] = self.timings.get("prebuild", 0.0) + (
+                time.monotonic() - started
+            )
+            self._prebuild_done.set()
+
+    def _take_prebuilt(self, host: str, port: int) -> Channel | None:
+        """Take the warm circuit if its exit policy is plausible for *host*."""
+        with self._prebuild_lock:
+            channel = self._prebuilt_channel
+            self._prebuilt_channel = None
+        if channel is None:
+            return None
+        hops = getattr(channel.circuit, "hops", None) or []
+        if not hops:
+            channel.close()
+            return None
+        verdict = hops[-1].accepts_port(port)
+        if verdict is False:
+            channel.close()
+            return None
+        channel.busy = True
+        return channel
 
     @staticmethod
     def _exit_fingerprint(circuit: Circuit) -> str | None:
@@ -552,6 +667,7 @@ class TorClient:
         method: str,
         body: bytes,
         headers: dict[str, str] | None,
+        prefer_prebuilt: bool = False,
     ) -> dict:
         """Run one request, retrying stale streams and refusing exits.
 
@@ -563,8 +679,15 @@ class TorClient:
         exclude: list[str] = []
         stale_retried = False
         for attempt in range(attempts):
+            def factory() -> Channel:
+                if prefer_prebuilt:
+                    prebuilt = self._take_prebuilt(host, port)
+                    if prebuilt is not None:
+                        return prebuilt
+                return build_channel(tuple(exclude))
+
             connection = self._open_http(
-                host, port, tls, timeout, key, lambda: build_channel(tuple(exclude))
+                host, port, tls, timeout, key, factory
             )
             reused = connection.reused
             try:
@@ -621,12 +744,13 @@ class TorClient:
         self.period_length = max(60, int(self.params.get("hsdir-interval", 1440)))
         if not self.relays:
             raise TorDirectoryError("Consensus produced no usable relays")
+        self._schedule_prebuild()
         return self
 
     # -- bridges ------------------------------------------------------------
 
     def _prepare_bridges(self) -> None:
-        """Fetch and verify the descriptor of every configured bridge."""
+        """Load or fetch and verify the descriptor of every configured bridge."""
         if not self.bridges:
             return
         errors: list[str] = []
@@ -638,6 +762,16 @@ class TorClient:
                     )
                     continue
                 if bridge.fingerprint in self._bridge_relays:
+                    self._bridge_succeeded(bridge)
+                    continue
+                cached = self._cached_bridge_descriptor(bridge)
+                if cached is not None:
+                    self._bridge_relays[bridge.fingerprint] = (cached, bridge)
+                    self._bridge_succeeded(bridge)
+                    self.bridge_notes.append(
+                        f"{cached.nickname} via {bridge.method} "
+                        f"({cached.address}:{cached.or_port}, cached descriptor)"
+                    )
                     continue
                 try:
                     relay = self._fetch_bridge_descriptor(bridge)
@@ -645,6 +779,7 @@ class TorClient:
                     errors.append(f"{bridge.endpoint}: {exc}")
                     continue
                 self._bridge_relays[relay.fingerprint] = (relay, bridge)
+                self._bridge_succeeded(bridge)
                 self.bridge_notes.append(
                     f"{relay.nickname} via {bridge.method} "
                     f"({relay.address}:{relay.or_port})"
@@ -657,14 +792,141 @@ class TorClient:
         entry = self._bridge_relays.get(relay.fingerprint)
         return entry[1] if entry else None
 
+    def _mark_bridge_failed(self, bridge: BridgeLine) -> None:
+        """Exclude a failed bridge and refresh its cached descriptor."""
+        if bridge.fingerprint is None:
+            return
+        self._invalidate_bridge_descriptor(bridge)
+        self._discard_bridge_link(bridge)
+        with self._bridge_lock:
+            self._bridge_failures.add(bridge.fingerprint)
+            self._bridge_failure_counts[bridge.fingerprint] = (
+                self._bridge_failure_counts.get(bridge.fingerprint, 0) + 1
+            )
+
+    def _bridge_succeeded(self, bridge: BridgeLine) -> None:
+        """Clear the failure mark after a verified descriptor or circuit."""
+        if bridge.fingerprint is None:
+            return
+        with self._bridge_lock:
+            self._bridge_failures.discard(bridge.fingerprint)
+            self._bridge_failure_counts.pop(bridge.fingerprint, None)
+
+    def _invalidate_bridge_descriptor(self, bridge: BridgeLine) -> None:
+        """Drop a cached bridge descriptor so the next use refetches it."""
+        if not bridge.fingerprint:
+            return
+        with self._bridge_lock:
+            self._bridge_relays.pop(bridge.fingerprint, None)
+        if not self.bridge_cache_file:
+            return
+        with self._bridge_cache_lock:
+            bridges = self._read_bridge_cache()
+            if bridges.pop(bridge.fingerprint, None) is None:
+                return
+            payload = json.dumps(
+                {"version": BRIDGE_CACHE_VERSION, "bridges": bridges},
+                separators=(",", ":"),
+            ).encode()
+            temp = (
+                f"{self.bridge_cache_file}.{os.getpid()}."
+                f"{threading.get_ident()}.tmp"
+            )
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(self.bridge_cache_file)),
+                    exist_ok=True,
+                )
+                with open(temp, "wb") as handle:
+                    handle.write(payload)
+                os.replace(temp, self.bridge_cache_file)
+            except OSError:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
     def _fetch_bridge_descriptor(self, bridge: BridgeLine) -> RelayInfo:
-        """Fetch a bridge's own descriptor over a one-hop CREATE_FAST circuit.
+        """Fetch a bridge's own descriptor over the persistent bridge session.
 
         The descriptor is pinned to the bridge line's fingerprint, which also
-        authenticates the link used for every later circuit.
+        authenticates the link used for every later circuit.  The verified
+        document is cached so a restart does not fetch it again.
         """
         body = self._bridge_http("/tor/server/authority", bridge=bridge)
-        return verify_server_descriptor(body.decode("latin-1"), bridge.fingerprint)
+        document = body.decode("latin-1")
+        try:
+            relay = verify_server_descriptor(document, bridge.fingerprint)
+        except TorError:
+            # Never keep a connection or cached descriptor whose document did
+            # not authenticate.
+            self._discard_bridge_session(bridge)
+            self._invalidate_bridge_descriptor(bridge)
+            raise
+        self._cache_bridge_descriptor(bridge, document)
+        return relay
+
+    def _bridge_session(self, bridge: BridgeLine) -> BridgeSession:
+        """Return the one persistent session for *bridge*, creating it lazily."""
+        key = bridge.fingerprint or f"{bridge.method}:{bridge.endpoint}"
+        with self._bridge_sessions_lock:
+            session = self._bridge_sessions.get(key)
+            if session is not None and session.bridge is not bridge:
+                session.close()
+                session = None
+            if session is None:
+                session = BridgeSession(bridge)
+                self._bridge_sessions[key] = session
+            return session
+
+    def _discard_bridge_session(self, bridge: BridgeLine) -> None:
+        key = bridge.fingerprint or f"{bridge.method}:{bridge.endpoint}"
+        with self._bridge_sessions_lock:
+            session = self._bridge_sessions.pop(key, None)
+        if session is not None:
+            session.close()
+
+    @staticmethod
+    def _bridge_link_key(bridge: BridgeLine) -> str:
+        return bridge.fingerprint or f"{bridge.method}:{bridge.endpoint}"
+
+    def _open_bridge_link(
+        self, bridge: BridgeLine, expected_ed25519_id: bytes | None
+    ) -> SharedLink:
+        stream = bridge_stream(bridge, timeout=15.0)
+        try:
+            link = LinkSession.from_stream(
+                stream, bridge.address, bridge.port, timeout=15.0
+            )
+            link.negotiate(expected_ed25519_id, timeout=30.0)
+        except BaseException:
+            stream.close()
+            raise
+        return SharedLink(link)
+
+    def _bridge_link(
+        self, bridge: BridgeLine, expected_ed25519_id: bytes | None
+    ) -> SharedLink:
+        """Return the shared link for *bridge*, creating it once.
+
+        The lock is held while connecting so two simultaneous circuits cannot
+        build two transports for the same bridge.
+        """
+        key = self._bridge_link_key(bridge)
+        with self._bridge_links_lock:
+            link = self._bridge_links.get(key)
+            if link is not None:
+                return link
+            link = self._open_bridge_link(bridge, expected_ed25519_id)
+            self._bridge_links[key] = link
+            return link
+
+    def _discard_bridge_link(self, bridge: BridgeLine) -> None:
+        key = self._bridge_link_key(bridge)
+        with self._bridge_links_lock:
+            link = self._bridge_links.pop(key, None)
+        if link is not None:
+            link.close()
 
     def _bridge_http(
         self,
@@ -675,110 +937,130 @@ class TorClient:
         timeout: float = 30.0,
         max_bytes: int = 20 * 1024 * 1024,
     ) -> bytes:
-        """GET a directory document from a bridge over BEGIN_DIR.
+        """GET a directory document over a reusable bridge circuit.
 
-        This runs before a consensus exists, so CREATE_FAST supplies the
-        one-hop circuit and the link is not authenticated yet; the returned
-        document must be verified by the caller (a bridge descriptor by its
-        fingerprint, a consensus by its signatures).
+        The descriptor, authority certificates, consensus and microdescriptors
+        all share one transport (one WebRTC connection for Snowflake) and one
+        CREATE_FAST circuit.  The returned document must still be verified by
+        the caller (a bridge descriptor by its fingerprint, a consensus by its
+        signatures).
         """
         if bridge is not None:
             candidates = [bridge]
         else:
             with self._bridge_lock:
-                candidates = [item[1] for item in self._bridge_relays.values()]
+                candidates = [
+                    item[1]
+                    for fingerprint, item in self._bridge_relays.items()
+                    if fingerprint not in self._bridge_failures
+                ]
         if not candidates:
             raise TorDirectoryError("No bridge is available for a directory request")
 
         errors: list[str] = []
-        extra = "".join(
-            f"{name}: {value}\r\n" for name, value in (headers or {}).items()
-        )
         for candidate in candidates:
-            stream = None
-            link = None
-            circuit = None
-            try:
-                stream = bridge_stream(candidate, timeout=timeout)
-                link = LinkSession.from_stream(
-                    stream, candidate.address, candidate.port, timeout=timeout
-                )
-                link.negotiate(None, timeout=timeout)
-                fingerprint = candidate.fingerprint or "0" * 40
-                placeholder = RelayInfo(
-                    nickname="bridge",
-                    fingerprint=fingerprint,
-                    identity_digest=bytes.fromhex(fingerprint),
-                    address=candidate.address,
-                    or_port=candidate.port,
-                    dir_port=0,
-                    flags=[],
-                )
-                circuit = Circuit.create_fast(link, placeholder, timeout=timeout)
-                stream_id = circuit.begin_stream("", 0, begin_dir=True, timeout=timeout)
-                request = (
-                    f"GET {path} HTTP/1.0\r\n"
-                    f"Host: {candidate.endpoint}\r\n"
-                    "User-Agent: torv3-python/1.0\r\n"
-                    "Accept-Encoding: identity\r\n"
-                    f"{extra}"
-                    "Connection: close\r\n\r\n"
-                ).encode()
-                circuit.send_data(stream_id, request)
-
-                raw = bytearray()
-                header_end = -1
-                body_length: int | None = None
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline and len(raw) < max_bytes:
-                    try:
-                        chunk = circuit.read_stream_data(
-                            stream_id, max(0.25, deadline - time.monotonic())
-                        )
-                    except TorStreamError:
-                        break
-                    if not chunk:
-                        continue
-                    raw += chunk
-                    if header_end < 0:
-                        position = raw.find(b"\r\n\r\n")
-                        if position >= 0:
-                            header_end = position + 4
-                            parsed_head = parse_http_response(bytes(raw[:header_end]))
-                            length = (
-                                parsed_head["headers"].get("content-length") or [None]
-                            )[0]
-                            if length is not None and str(length).isdigit():
-                                body_length = int(length)
-                    if (
-                        body_length is not None
-                        and header_end >= 0
-                        and len(raw) - header_end >= body_length
-                    ):
-                        break
-                circuit.close_stream(stream_id)
-                if not raw:
-                    raise TorDirectoryError("Bridge returned no directory response")
-                response = parse_http_response(bytes(raw))
-                if response["status"] != 200:
-                    raise TorDirectoryError(
-                        f"Bridge returned HTTP {response['status']} for {path}"
+            session = self._bridge_session(candidate)
+            # A session that was already warm gets one retry on a fresh
+            # connection if the bridge dropped it; a brand-new session does not.
+            attempts = 2 if session.circuit is not None else 1
+            for attempt in range(attempts):
+                try:
+                    body = session.request(
+                        path,
+                        headers=headers,
+                        timeout=timeout,
+                        max_bytes=max_bytes,
                     )
-                if not response["body"]:
-                    raise TorDirectoryError("Bridge returned an empty directory response")
-                return response["body"]
-            except TorError as exc:
-                errors.append(f"{candidate.endpoint}: {exc}")
-            finally:
-                if circuit is not None:
-                    circuit.close()
-                elif link is not None:
-                    link.close()
-                elif stream is not None:
-                    stream.close()
+                    self._bridge_succeeded(candidate)
+                    return body
+                except TorDirectoryError as exc:
+                    if "HTTP 304" in str(exc):
+                        raise
+                    errors.append(f"{candidate.endpoint}: {exc}")
+                    self._mark_bridge_failed(candidate)
+                    break
+                except TorError as exc:
+                    errors.append(f"{candidate.endpoint}: {exc}")
+                    self._mark_bridge_failed(candidate)
+                    self._discard_bridge_session(candidate)
+                    if attempt + 1 >= attempts:
+                        break
+                    session = self._bridge_session(candidate)
         raise TorDirectoryError(
             f"Could not fetch {path} from a bridge: {'; '.join(errors[:3])}"
         )
+
+    # -- bridge descriptor cache -------------------------------------------
+
+    def _read_bridge_cache(self) -> dict:
+        if not self.bridge_cache_file:
+            return {}
+        try:
+            with open(self.bridge_cache_file, "rb") as handle:
+                data = json.loads(handle.read().decode())
+        except (OSError, ValueError, UnicodeDecodeError):
+            return {}
+        if data.get("version") != BRIDGE_CACHE_VERSION:
+            return {}
+        bridges = data.get("bridges")
+        return bridges if isinstance(bridges, dict) else {}
+
+    def _cached_bridge_descriptor(self, bridge: BridgeLine) -> RelayInfo | None:
+        """Return a verified, unexpired cached descriptor for *bridge*."""
+        if not bridge.fingerprint or not self.bridge_cache_file:
+            return None
+        with self._bridge_cache_lock:
+            entry = self._read_bridge_cache().get(bridge.fingerprint)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            saved_at = int(entry.get("saved_at", 0))
+            encoded = str(entry.get("descriptor", ""))
+            document = base64.b64decode(encoded, validate=True).decode("latin-1")
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return None
+        age = time.time() - saved_at
+        if saved_at <= 0 or age < -300 or age > BRIDGE_DESCRIPTOR_TTL:
+            return None
+        try:
+            relay = verify_server_descriptor(document, bridge.fingerprint)
+        except (TorDirectoryError, ValueError, TypeError):
+            return None
+        if not relay.can_extend():
+            return None
+        return relay
+
+    def _cache_bridge_descriptor(self, bridge: BridgeLine, document: str) -> None:
+        """Atomically store a descriptor that has already been verified."""
+        if not bridge.fingerprint or not self.bridge_cache_file:
+            return
+        with self._bridge_cache_lock:
+            bridges = self._read_bridge_cache()
+            bridges[bridge.fingerprint] = {
+                "saved_at": int(time.time()),
+                "descriptor": base64.b64encode(document.encode("latin-1")).decode(),
+            }
+            payload = json.dumps(
+                {"version": BRIDGE_CACHE_VERSION, "bridges": bridges},
+                separators=(",", ":"),
+            ).encode()
+            temp = (
+                f"{self.bridge_cache_file}.{os.getpid()}."
+                f"{threading.get_ident()}.tmp"
+            )
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(self.bridge_cache_file)),
+                    exist_ok=True,
+                )
+                with open(temp, "wb") as handle:
+                    handle.write(payload)
+                os.replace(temp, self.bridge_cache_file)
+            except OSError:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
 
     def _fetch_directory(
         self,
@@ -838,6 +1120,7 @@ class TorClient:
                 relay
                 for fingerprint, (relay, _) in self._bridge_relays.items()
                 if fingerprint not in excluded
+                and fingerprint not in self._bridge_failures
             ]
         if not candidates:
             raise TorDirectoryError("No usable bridge left")
@@ -880,31 +1163,73 @@ class TorClient:
             raise TorDirectoryError(f"No ed25519 identity for {first.nickname}")
 
         bridge = self._bridge_for(first)
-        try:
-            if bridge is not None:
-                stream = bridge_stream(bridge, timeout=15.0)
-                link = LinkSession.from_stream(
-                    stream, bridge.address, bridge.port, timeout=15.0
-                )
-                link.negotiate(first.ed25519_id, timeout=30.0)
-            else:
-                link = LinkSession.connect(first.address, first.or_port, timeout=15.0)
-                link.negotiate(first.ed25519_id, timeout=30.0)
-        except TorError:
+        excluded: set[str] = set()
+        while True:
             if bridge is None:
-                self.guards.reject(first.fingerprint)
-            raise
+                link = None
+                circuit = None
+                try:
+                    link = LinkSession.connect(
+                        first.address, first.or_port, timeout=15.0
+                    )
+                    link.negotiate(first.ed25519_id, timeout=30.0)
+                    circuit = Circuit.create(link, first, timeout=20.0)
+                    for hop in hops[1:]:
+                        circuit.extend(hop, timeout=20.0)
+                except TorError:
+                    if circuit is not None:
+                        circuit.close()
+                    elif link is not None:
+                        link.close()
+                    self.guards.reject(first.fingerprint)
+                    raise
+                if self.padding:
+                    circuit.enable_padding()
+                return circuit
 
-        circuit = Circuit.create(link, first, timeout=20.0)
-        try:
-            for hop in hops[1:]:
-                circuit.extend(hop, timeout=20.0)
-        except TorError:
-            circuit.close()
-            raise
-        if self.padding:
-            circuit.enable_padding()
-        return circuit
+            circuit = None
+            view = None
+            try:
+                bridge_link = self._bridge_link(bridge, first.ed25519_id)
+                circuit_id = random_circuit_id()
+                view = bridge_link.circuit(circuit_id)
+                circuit = Circuit.create(
+                    view, first, circuit_id=circuit_id, timeout=20.0
+                )
+                for hop in hops[1:]:
+                    circuit.extend(hop, timeout=20.0)
+            except TorError as exc:
+                if circuit is not None:
+                    circuit.close()
+                elif view is not None:
+                    view.close()
+                self._mark_bridge_failed(bridge)
+                excluded.add(first.fingerprint)
+                try:
+                    alternative = self._bridge_guard(exclude=list(excluded))
+                except TorError:
+                    raise exc from None
+                if alternative.fingerprint == first.fingerprint:
+                    raise
+                alternative_bridge = self._bridge_for(alternative)
+                transport = (
+                    alternative_bridge.method
+                    if alternative_bridge is not None
+                    else "another transport"
+                )
+                self.bridge_notes.append(
+                    f"bridge {bridge.endpoint} failed; "
+                    f"falling back to {alternative.nickname} via {transport}"
+                )
+                first = alternative
+                bridge = alternative_bridge
+                hops = [alternative, *hops[1:]]
+                continue
+
+            self._bridge_succeeded(bridge)
+            if self.padding:
+                circuit.enable_padding()
+            return circuit
 
     def _build_circuit_to(self, target: RelayInfo, exclude: list[str] | None = None, attempts: int = 3) -> Circuit:
         last: TorError | None = None
@@ -1057,6 +1382,7 @@ class TorClient:
             method=method,
             body=body,
             headers=headers,
+            prefer_prebuilt=isolation_key is None,
         )
 
     def _request_onion(
@@ -1106,35 +1432,237 @@ class TorClient:
             onion.set_client_auth_key(client_auth_key)
         return onion
 
+    @staticmethod
+    def _onion_descriptor_key(onion: OnionV3) -> tuple[bytes, bytes | None]:
+        """Separate descriptors decrypted with different client-auth keys."""
+        return onion.blinded, getattr(onion, "client_auth_key", None)
+
+    @staticmethod
+    def _onion_cache_key(blinded: bytes) -> str:
+        return base64.b64encode(blinded).decode("ascii")
+
+    def _read_onion_cache(self) -> dict[str, dict]:
+        """Load only syntactically valid, unexpired public descriptor entries.
+
+        The descriptor itself is deliberately not trusted here.  It is verified
+        with the onion's blinded key the first time a request asks for it, so a
+        corrupted or stale cache file cannot bypass descriptor verification.
+        """
+        if not self.onion_cache_file:
+            return {}
+        try:
+            with open(self.onion_cache_file, "rb") as handle:
+                data = json.loads(handle.read().decode())
+        except (OSError, ValueError, UnicodeDecodeError):
+            return {}
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != ONION_CACHE_VERSION
+        ):
+            return {}
+        entries = data.get("descriptors")
+        if not isinstance(entries, dict):
+            return {}
+        now = int(time.time())
+        cache: dict[str, dict] = {}
+        for cache_key, entry in entries.items():
+            if not isinstance(cache_key, str) or not isinstance(entry, dict):
+                continue
+            try:
+                blinded = base64.b64decode(cache_key, validate=True)
+                descriptor = base64.b64decode(
+                    str(entry.get("descriptor", "")), validate=True
+                )
+                expires_at = int(entry.get("expires_at", 0))
+                saved_at = int(entry.get("saved_at", 0))
+            except (ValueError, TypeError, binascii.Error):
+                continue
+            if len(blinded) != 32 or not descriptor or expires_at <= now:
+                continue
+            cache[cache_key] = {
+                "descriptor": descriptor,
+                "expires_at": expires_at,
+                "saved_at": saved_at,
+            }
+        return cache
+
+    def _write_onion_cache(self) -> None:
+        """Atomically persist public descriptors; failures are non-fatal."""
+        if not self.onion_cache_file:
+            return
+        with self._onion_cache_lock:
+            descriptors: dict[str, dict] = {}
+            for cache_key, entry in self._onion_cache.items():
+                descriptor = entry.get("descriptor")
+                if not isinstance(descriptor, bytes):
+                    continue
+                descriptors[cache_key] = {
+                    "saved_at": int(entry.get("saved_at", 0)),
+                    "expires_at": int(entry.get("expires_at", 0)),
+                    "descriptor": base64.b64encode(descriptor).decode("ascii"),
+                }
+            payload = json.dumps(
+                {"version": ONION_CACHE_VERSION, "descriptors": descriptors},
+                separators=(",", ":"),
+            ).encode()
+            temp = (
+                f"{self.onion_cache_file}.{os.getpid()}."
+                f"{threading.get_ident()}.tmp"
+            )
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(self.onion_cache_file)),
+                    exist_ok=True,
+                )
+                with open(temp, "wb") as handle:
+                    handle.write(payload)
+                os.chmod(temp, 0o600)
+                os.replace(temp, self.onion_cache_file)
+            except OSError:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    def _forget_persisted_onion(self, cache_key: str) -> None:
+        with self._onion_cache_lock:
+            if self._onion_cache.pop(cache_key, None) is not None:
+                self._write_onion_cache()
+
+    def _load_persisted_onion_descriptor(
+        self, onion: OnionV3, accepted: int
+    ) -> tuple[bytes, dict] | None:
+        if getattr(onion, "client_auth_key", None) is not None:
+            return None
+        cache_key = self._onion_cache_key(onion.blinded)
+        with self._onion_cache_lock:
+            entry = self._onion_cache.get(cache_key)
+            if entry is None:
+                return None
+            descriptor = entry["descriptor"]
+            expires_at = int(entry["expires_at"])
+        if expires_at <= int(time.time()):
+            self._forget_persisted_onion(cache_key)
+            return None
+        try:
+            parsed = onion.decrypt_descriptor(descriptor)
+            revision = int(parsed["revision"])
+            if not parsed.get("introduction_points"):
+                raise TorOnionError("Cached descriptor lists no introduction points")
+        except (
+            TorError,
+            ValueError,
+            KeyError,
+            TypeError,
+            UnicodeDecodeError,
+            binascii.Error,
+        ):
+            self._forget_persisted_onion(cache_key)
+            return None
+        if revision < accepted:
+            self._forget_persisted_onion(cache_key)
+            return None
+        remaining = max(1.0, float(expires_at - time.time()))
+        with self._onion_lock:
+            self._onion_descriptors[self._onion_descriptor_key(onion)] = {
+                "descriptor": descriptor,
+                "parsed": parsed,
+                "revision": revision,
+                "expires_at": time.monotonic() + remaining,
+            }
+            self.descriptor_revisions[onion.blinded] = max(revision, accepted)
+        return descriptor, parsed
+
+    def _cached_onion_descriptor(
+        self, onion: OnionV3
+    ) -> tuple[bytes, dict] | None:
+        key = self._onion_descriptor_key(onion)
+        accepted = self.descriptor_revisions.get(onion.blinded, 0)
+        with self._onion_lock:
+            entry = self._onion_descriptors.get(key)
+            if entry is not None and (
+                entry["expires_at"] <= time.monotonic()
+                or entry["revision"] < accepted
+            ):
+                self._onion_descriptors.pop(key, None)
+                entry = None
+            if entry is not None:
+                return entry["descriptor"], entry["parsed"]
+        return self._load_persisted_onion_descriptor(onion, accepted)
+
+    def _remember_onion_descriptor(
+        self, onion: OnionV3, descriptor: bytes, parsed: dict
+    ) -> None:
+        revision = int(parsed["revision"])
+        lifetime = int(parsed.get("lifetime") or 0)
+        ttl = ONION_DESCRIPTOR_TTL
+        if lifetime:
+            ttl = min(max(lifetime * 60, 60), 12 * 3600)
+        now = time.monotonic()
+        with self._onion_lock:
+            self._onion_descriptors[self._onion_descriptor_key(onion)] = {
+                "descriptor": descriptor,
+                "parsed": parsed,
+                "revision": revision,
+                "expires_at": now + ttl,
+            }
+            self.descriptor_revisions[onion.blinded] = revision
+        if getattr(onion, "client_auth_key", None) is None:
+            with self._onion_cache_lock:
+                self._onion_cache[self._onion_cache_key(onion.blinded)] = {
+                    "descriptor": descriptor,
+                    "saved_at": int(time.time()),
+                    "expires_at": int(time.time() + ttl),
+                }
+                self._write_onion_cache()
+
+    def _onion_descriptor(
+        self, onion: OnionV3, timeout: float
+    ) -> tuple[bytes, dict]:
+        cached = self._cached_onion_descriptor(onion)
+        if cached is not None:
+            return cached
+
+        descriptor, parsed = self._fetch_onion_descriptor(onion, timeout)
+        revision = int(parsed["revision"])
+        accepted = self.descriptor_revisions.get(onion.blinded)
+        if accepted is not None and revision < accepted:
+            self._drop_onion_descriptor(onion)
+            raise TorOnionError(
+                f"Descriptor revision {revision} for {onion.hostname()} is older than "
+                f"accepted revision {accepted}"
+            )
+        self._remember_onion_descriptor(onion, descriptor, parsed)
+        return descriptor, parsed
+
+    def _drop_onion_descriptor(self, onion: OnionV3) -> None:
+        with self._onion_lock:
+            self._onion_descriptors.pop(self._onion_descriptor_key(onion), None)
+        if getattr(onion, "client_auth_key", None) is None:
+            self._forget_persisted_onion(self._onion_cache_key(onion.blinded))
+
     def _onion_rendezvous(
         self, onion: OnionV3, timeout: float
     ) -> tuple[Circuit, Circuit | None]:
         """Fetch the descriptor, introduce, and establish a rendezvous.
 
         Returns the rendezvous circuit with the end-to-end layer installed, plus
-        the introduction circuit (already used, safe to close).  HTTP and raw
-        TCP both call this before opening their stream.
+        the introduction circuit.  Tor's rend-spec requires a successful
+        introduction circuit to be closed rather than reused; the caller owns
+        it and closes it after opening the rendezvous stream.  HTTP and raw TCP
+        both call this before opening their stream.
         """
-        descriptor, parsed = self._fetch_onion_descriptor(onion, timeout)
-
-        revision = int(parsed["revision"])
-        accepted = self.descriptor_revisions.get(onion.blinded)
-        if accepted is not None and revision < accepted:
-            raise TorOnionError(
-                f"Descriptor revision {revision} for {onion.hostname()} is older than "
-                f"accepted revision {accepted}"
-            )
-        self.descriptor_revisions[onion.blinded] = revision
+        _, parsed = self._onion_descriptor(onion, timeout)
 
         intro_points = parsed["introduction_points"]
         if not intro_points:
+            self._drop_onion_descriptor(onion)
             raise TorOnionError(
                 f"Descriptor for {onion.hostname()} lists no usable introduction points"
             )
 
         rendezvous = self.pick_path(1, ("Fast", "Running"))[0]
         rendezvous_circuit = self._build_circuit_to(rendezvous)
-        intro_circuit: Circuit | None = None
 
         try:
             cookie = secrets.token_bytes(20)
@@ -1152,39 +1680,65 @@ class TorClient:
             ordered = list(intro_points)
             secrets.SystemRandom().shuffle(ordered)
             introduce: dict | None = None
+            intro_circuit: Circuit | None = None
             last_status: int | None = None
+            last_error: TorError | None = None
 
             for point in ordered[:3]:
-                intro_relay = self.relay_from_link_specifiers(point["link_specifiers"])
+                intro_relay = self.relay_from_link_specifiers(
+                    point["link_specifiers"]
+                )
                 if intro_relay is None:
                     continue
                 if intro_circuit is not None:
                     intro_circuit.close()
-                intro_circuit = self._build_circuit_to(
-                    intro_relay, [rendezvous.fingerprint]
-                )
-                candidate = onion.build_introduce1(
-                    point,
-                    rendezvous.ntor_onion_key,
-                    specs,
-                    cookie,
-                )
-                intro_circuit.send_relay(
-                    Commands.RELAY_INTRODUCE1,
-                    0,
-                    candidate["body"],
-                    intro_circuit.hop_count() - 1,
-                    early=True,
-                )
-                ack = intro_circuit.wait_for_relay(Commands.RELAY_INTRODUCE_ACK, timeout)
-                last_status = struct.unpack(">H", ack[2][:2])[0] if len(ack[2]) >= 2 else -1
-                if last_status == 0:
-                    introduce = candidate
-                    break
+                    intro_circuit = None
+                try:
+                    intro_circuit = self._build_circuit_to(
+                        intro_relay, [rendezvous.fingerprint]
+                    )
+                    rendezvous_key = rendezvous.ntor_onion_key
+                    if rendezvous_key is None:
+                        continue
+                    candidate = onion.build_introduce1(
+                        point,
+                        rendezvous_key,
+                        specs,
+                        cookie,
+                    )
+                    intro_circuit.send_relay(
+                        Commands.RELAY_INTRODUCE1,
+                        0,
+                        candidate["body"],
+                        intro_circuit.hop_count() - 1,
+                        early=True,
+                    )
+                    ack = intro_circuit.wait_for_relay(
+                        Commands.RELAY_INTRODUCE_ACK, timeout
+                    )
+                    last_status = (
+                        struct.unpack(">H", ack[2][:2])[0]
+                        if len(ack[2]) >= 2
+                        else -1
+                    )
+                    if last_status == 0:
+                        introduce = candidate
+                        break
+                except TorError as exc:
+                    last_error = exc
+                if intro_circuit is not None:
+                    intro_circuit.close()
+                    intro_circuit = None
 
             if introduce is None:
+                self._drop_onion_descriptor(onion)
+                detail = (
+                    f"last status {last_status}"
+                    if last_status is not None
+                    else str(last_error or "no usable introduction point")
+                )
                 raise TorOnionError(
-                    f"Every introduction point rejected the request (last status {last_status})"
+                    f"Every introduction point rejected the request ({detail})"
                 )
 
             rendezvous2 = rendezvous_circuit.wait_for_relay(
@@ -1195,6 +1749,7 @@ class TorClient:
                 keys["df"], keys["db"], keys["kf"], keys["kb"]
             )
         except BaseException:
+            self._drop_onion_descriptor(onion)
             if intro_circuit is not None:
                 intro_circuit.close()
             rendezvous_circuit.close()
@@ -1649,9 +2204,14 @@ class TorClient:
             def build_channel(exclude: tuple[str, ...]) -> Channel:
                 return self._build_exit_channel(host, port, exclude)
 
-        connection = self._open_http(
-            host, port, tls, timeout, key, lambda: build_channel(())
-        )
+        def factory() -> Channel:
+            if not host.endswith(".onion") and isolation_key is None:
+                prebuilt = self._take_prebuilt(host, port)
+                if prebuilt is not None:
+                    return prebuilt
+            return build_channel(())
+
+        connection = self._open_http(host, port, tls, timeout, key, factory)
         authority = format_authority(host, port, 443 if tls else 80)
         try:
             request = build_http_request(
@@ -1721,7 +2281,8 @@ class TorClient:
         hops = 0
         while True:
             response = self.open(current, headers=headers or None, **open_kwargs)
-            location = (response.headers.get("location") or [None])[0]
+            location_values = response.headers.get("location") or []
+            location = location_values[0] if location_values else ""
             if (
                 not follow_redirects
                 or response.status not in (301, 302, 303, 307, 308)

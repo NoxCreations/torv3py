@@ -1,0 +1,32 @@
+name: Fuzz
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 4 * * 0"
+
+jobs:
+  atheris:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.8"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install -e .
+          python -m pip install atheris
+      - name: Deterministic smoke
+        run: python fuzz/fuzz_parsers.py --smoke
+      - name: Longer campaign
+        run: python fuzz/fuzz_parsers.py -max_total_time=300 -timeout=10 -print_final_stats=1
+      - name: Keep crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: crash-*
+          if-no-files-found: ignore

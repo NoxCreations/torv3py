@@ -90,7 +90,7 @@ class Cell:
         return cls(circuit_id, command, payload.ljust(Commands.PAYLOAD_LEN, b"\x00"), False)
 
     @classmethod
-    def variable(cls, circuit_id: int, command: int, body: bytes) -> "Cell":
+    def make_variable(cls, circuit_id: int, command: int, body: bytes) -> "Cell":
         return cls(circuit_id, command, body, True)
 
     def encode(self, circ_id_width: int = 4) -> bytes:

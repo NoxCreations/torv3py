@@ -77,6 +77,10 @@ ANSWER_IPV6 = 0x06
 ANSWER_ERROR_TRANSIENT = 0xF0
 ANSWER_ERROR_NONTRANSIENT = 0xF1
 
+MAX_RESOLVE_BYTES = 64 * 1024
+MAX_RESOLVE_ANSWERS = 64
+MAX_RESOLVE_HOSTNAME = 255
+
 
 def describe_reason(reason: int) -> str:
     return REASON_NAMES.get(reason, f"reason {reason}")
@@ -154,8 +158,11 @@ class TorSocket:
             if remaining <= 0:
                 raise TimeoutError(f"Timed out reading from {self.endpoint}")
             try:
+                # Poll briefly so a writer on another thread can acquire the
+                # circuit I/O lock; blocking for the whole deadline would
+                # starve the SOCKS/duplex sender and stall TLS handshakes.
                 chunk = self.circuit.read_stream_data_if_available(
-                    self.stream_id, remaining
+                    self.stream_id, min(remaining, 0.1)
                 )
             except TorStreamError as exc:
                 if exc.reason == REASON_DONE:
@@ -166,6 +173,7 @@ class TorSocket:
                 ) from None
             if chunk:
                 return chunk[:bufsize]
+            time.sleep(0.001)
 
     def recv_all(self, limit: int | None = None) -> bytes:
         """Read until the peer closes the stream, optionally capped by *limit*."""
@@ -207,9 +215,13 @@ class TorSocket:
 
 def parse_resolve_response(payload: bytes) -> list[str]:
     """Decode a RELAY_RESOLVED payload into IP addresses (or hostnames)."""
+    if len(payload) > MAX_RESOLVE_BYTES:
+        raise TorError("RELAY_RESOLVED payload exceeded the size limit")
     answers: list[str] = []
     offset = 0
     while offset < len(payload):
+        if len(answers) >= MAX_RESOLVE_ANSWERS:
+            raise TorError("RELAY_RESOLVED returned too many answers")
         if offset + 2 > len(payload):
             raise TorError("Truncated RELAY_RESOLVED answer")
         answer_type = payload[offset]
@@ -229,6 +241,8 @@ def parse_resolve_response(payload: bytes) -> list[str]:
                 raise TorError("Malformed IPv6 answer in RELAY_RESOLVED")
             answers.append(socket.inet_ntop(socket.AF_INET6, value))
         elif answer_type == ANSWER_HOSTNAME:
+            if len(value) > MAX_RESOLVE_HOSTNAME:
+                raise TorError("RELAY_RESOLVED hostname is too long")
             answers.append(value.decode("ascii", "replace"))
         elif answer_type in (ANSWER_ERROR_TRANSIENT, ANSWER_ERROR_NONTRANSIENT):
             kind = "transient" if answer_type == ANSWER_ERROR_TRANSIENT else "nontransient"

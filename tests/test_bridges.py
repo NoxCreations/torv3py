@@ -3,11 +3,11 @@ import unittest
 
 from torv3.bridges import (
     BridgeLine,
+    bridge_stream,
     default_snowflake_bridge,
     normalize_bridges,
     parse_bridge_line,
     parse_bridge_lines,
-    bridge_stream,
 )
 from torv3.errors import TorConnectionError, TorError
 from torv3.snowflake import SnowflakeStream, encode_client_poll, parse_broker_answer

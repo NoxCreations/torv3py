@@ -27,6 +27,10 @@ class TorOnionError(TorError):
     """Hidden-service descriptor, introduction, or rendezvous failure."""
 
 
+class TorBridgeDiscoveryError(TorError):
+    """A BridgeDB/Moat WebTunnel bridge discovery request failed."""
+
+
 class TorStreamError(TorError):
     """A stream was closed by the relay or the remote peer (RELAY_END)."""
 

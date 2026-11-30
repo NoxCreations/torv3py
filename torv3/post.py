@@ -43,6 +43,7 @@ class TorHTTPClient(TorClient):
         max_bytes: int = 8 * 1024 * 1024,
         max_redirects: int = 5,
         client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
     ) -> dict:
         """Send one request with an arbitrary method and body.
 
@@ -67,6 +68,7 @@ class TorHTTPClient(TorClient):
                 timeout=timeout,
                 max_bytes=max_bytes,
                 client_auth_key=client_auth_key,
+                isolation_key=isolation_key,
                 method=method,
                 body=body,
                 headers=current_headers,
@@ -114,6 +116,7 @@ class TorHTTPClient(TorClient):
         max_bytes: int = 8 * 1024 * 1024,
         max_redirects: int = 5,
         client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
     ) -> dict:
         """POST to *url* with a JSON, form, raw or multipart body.
 
@@ -139,6 +142,7 @@ class TorHTTPClient(TorClient):
             max_bytes=max_bytes,
             max_redirects=max_redirects,
             client_auth_key=client_auth_key,
+            isolation_key=isolation_key,
         )
 
     def get(self, url: str, **kwargs: Any) -> dict:
@@ -180,6 +184,7 @@ class TorHTTPClient(TorClient):
         max_bytes: int = 8 * 1024 * 1024,
         max_redirects: int = 5,
         client_auth_key: str | bytes | None = None,
+        isolation_key: str | None = None,
     ) -> dict:
         body, content_type = _encode_body(json=json, data=data, files=files)
         merged = dict(headers or {})
@@ -196,6 +201,7 @@ class TorHTTPClient(TorClient):
             max_bytes=max_bytes,
             max_redirects=max_redirects,
             client_auth_key=client_auth_key,
+            isolation_key=isolation_key,
         )
 
 
