@@ -660,11 +660,14 @@ class TorOnionService:
             need = self.intro_point_count - len(active)
 
         used = {point.relay.fingerprint for point in active}
+        failed: set[str] = set()
         attempts = 0
         while need > 0 and attempts < self.intro_point_count * 4 and not self._stop.is_set():
             attempts += 1
             try:
-                candidate = self.client.pick_path(1, ("Fast", "Running"))[0]
+                candidate = self.client.pick_path(
+                    1, ("Fast", "Running"), tuple(failed)
+                )[0]
             except TorError as exc:
                 self.last_error = str(exc)
                 continue
@@ -685,6 +688,9 @@ class TorOnionService:
                 self._establish_intro(point)
             except Exception as exc:
                 self.last_error = str(exc)
+                # A relay whose ORPort refused the link cannot host this
+                # introduction point on any path, so never pick it again.
+                failed.add(candidate.fingerprint)
                 if point.circuit is not None:
                     try:
                         point.circuit.close()

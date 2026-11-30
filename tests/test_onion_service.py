@@ -13,7 +13,7 @@ from torv3.certs import parse_ed25519_cert
 from torv3.circuit import Circuit
 from torv3.crypto import ed25519_blind_public_key, mac_sha3
 from torv3.directory import RelayInfo
-from torv3.errors import TorOnionError
+from torv3.errors import TorConnectionError, TorDirectoryError, TorOnionError
 from torv3.onion import OnionV3
 from torv3.service import (
     IntroductionPoint,
@@ -259,6 +259,57 @@ class _RecordingClient:
 
     def relay_from_link_specifiers(self, specs):
         return self.relay
+
+
+class _RefusingClient:
+    """Client stub whose first relay refuses the ORPort on every build."""
+
+    def __init__(self, relays: list[RelayInfo]) -> None:
+        self.relays = relays
+        self.picks: list[tuple[str, ...]] = []
+        self.built: list[RelayInfo] = []
+
+    def pick_path(self, hops, flags=(), exclude=()):  # noqa: ANN001, ARG002
+        self.picks.append(tuple(exclude))
+        for candidate in self.relays:
+            if candidate.fingerprint not in exclude:
+                return [candidate]
+        raise TorDirectoryError("no usable relay left")
+
+    def _build_circuit_to(self, target, *args, **kwargs):  # noqa: ANN002, ARG002
+        self.built.append(target)
+        if target is self.relays[0]:
+            error = TorConnectionError("[Errno 111] Connection refused")
+            error.failed_relay = target
+            raise error
+        return _RecordingCircuit()
+
+
+class IntroPointFailoverTests(unittest.TestCase):
+    """A refused introduction-point relay is not picked again."""
+
+    def test_refused_introduction_relay_is_not_picked_again(self) -> None:
+        refused = make_relay("refuser")
+        healthy = make_relay("healthy")
+        client = _RefusingClient([refused, healthy])
+        service = TorOnionService(
+            client,
+            "127.0.0.1",
+            1,
+            identity=ServiceIdentity.generate(),
+            intro_points=1,
+        )
+        try:
+            service._refresh_introduction_points()
+            self.assertEqual(
+                [point.relay.fingerprint for point in service.intro_points],
+                [healthy.fingerprint],
+            )
+            self.assertEqual(client.built, [refused, healthy])
+            self.assertEqual(client.picks[0], ())
+            self.assertIn(refused.fingerprint, client.picks[1])
+        finally:
+            service.stop()
 
 
 class OnionServiceRegressionTests(unittest.TestCase):
