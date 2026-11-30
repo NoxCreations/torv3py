@@ -13,7 +13,8 @@ import hmac
 import struct
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -131,14 +132,15 @@ def ed25519_scalar_mult(scalar: bytes | int, point: bytes) -> bytes:
 def ed25519_blind_public_key(public_key: bytes, period_num: int, period_length: int) -> bytes:
     """HSv3 key blinding (rend-spec-v3 Appendix A)."""
     nonce = b"key-blind" + struct.pack(">Q", period_num) + struct.pack(">Q", period_length)
-    factor = hashlib.sha3_256(
-        b"Derive temporary signing key\x00"
-        + public_key
-        + b"(15112221349535400772501151409588531511454012693041857206046113283949847762202, "
-        + b"46316835694926478169428394003475163141307993866256225615783033603165251855960)"
-        + nonce
-    ).digest()
-    factor = bytearray(factor)
+    factor = bytearray(
+        hashlib.sha3_256(
+            b"Derive temporary signing key\x00"
+            + public_key
+            + b"(15112221349535400772501151409588531511454012693041857206046113283949847762202, "
+            + b"46316835694926478169428394003475163141307993866256225615783033603165251855960)"
+            + nonce
+        ).digest()
+    )
     factor[0] &= 248
     factor[31] = (factor[31] & 63) | 64
     try:
@@ -260,6 +262,8 @@ def rsa_verify(data: bytes, signature: bytes, public_key_pem: str, algorithm: st
         return False
     try:
         key = serialization.load_pem_public_key(public_key_pem.encode())
+        if not isinstance(key, rsa.RSAPublicKey):
+            return False
         numbers = key.public_numbers()
     except (ValueError, TypeError):
         return False
@@ -276,6 +280,8 @@ def rsa_verify(data: bytes, signature: bytes, public_key_pem: str, algorithm: st
 
 def rsa_public_numbers(public_key_pem: str) -> tuple[int, int]:
     key = serialization.load_pem_public_key(public_key_pem.encode())
+    if not isinstance(key, rsa.RSAPublicKey):
+        raise ValueError("Not an RSA public key")
     numbers = key.public_numbers()
     return numbers.n, numbers.e
 

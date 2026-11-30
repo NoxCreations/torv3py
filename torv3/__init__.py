@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .bridge_discovery import discover_webtunnel_bridges
 from .bridges import (
     BridgeLine,
     default_snowflake_bridge,
@@ -12,6 +13,7 @@ from .bridges import (
 from .client import GuardSet, TorClient, fetch
 from .decoding import CookieJar
 from .errors import (
+    TorBridgeDiscoveryError,
     TorConnectionError,
     TorDirectoryError,
     TorError,
@@ -23,10 +25,13 @@ from .errors import (
 from .onion import OnionV3, encode_address, parse_address
 from .pool import Channel, CircuitPool
 from .post import TorHTTPClient, TorPostClient
+from .shared_link import SharedLink, SharedLinkCircuit
 from .snowflake import SnowflakeStream
+from .snowflake_tunnel import SnowflakeTunnel
 from .socks import Socks5Server
-from .streaming import StreamedResponse
 from .stream import TorSocket
+from .streaming import StreamedResponse
+from .webtunnel import WebTunnelStream
 
 __all__ = [
     "TorClient",
@@ -37,11 +42,16 @@ __all__ = [
     "Channel",
     "Socks5Server",
     "SnowflakeStream",
+    "SnowflakeTunnel",
+    "SharedLink",
+    "SharedLinkCircuit",
+    "WebTunnelStream",
     "BridgeLine",
     "parse_bridge_line",
     "parse_bridge_lines",
     "load_bridges",
     "default_snowflake_bridge",
+    "discover_webtunnel_bridges",
     "StreamedResponse",
     "CookieJar",
     "GuardSet",
@@ -50,6 +60,7 @@ __all__ = [
     "encode_address",
     "parse_address",
     "TorError",
+    "TorBridgeDiscoveryError",
     "TorProtocolError",
     "TorConnectionError",
     "TorDirectoryError",

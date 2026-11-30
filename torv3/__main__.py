@@ -8,9 +8,10 @@ import os
 import sys
 
 from . import __version__
+from .bridge_discovery import BRIDGE_SOURCES, discover_webtunnel_bridges
 from .bridges import default_snowflake_bridge, load_bridges, parse_bridge_line
 from .circuit import format_addr_port
-from .errors import TorStreamError
+from .errors import TorBridgeDiscoveryError, TorStreamError
 from .post import TorHTTPClient
 from .socks import Socks5Server
 from .stream import REASON_DONE, REASON_TIMEOUT
@@ -160,12 +161,23 @@ def _make_client(parser: argparse.ArgumentParser, args: argparse.Namespace) -> T
             bridges.append(parse_bridge_line(line))
         if args.bridges:
             bridges.extend(load_bridges(args.bridges))
+        if getattr(args, "discover_webtunnel", False) and not bridges:
+            bridges.extend(
+                discover_webtunnel_bridges(
+                    getattr(args, "bridge_source", "auto"),
+                    timeout=getattr(args, "discovery_timeout", 15.0),
+                )
+            )
     except ValueError as exc:
         parser.error(str(exc))
+    except TorBridgeDiscoveryError as exc:
+        parser.error(f"WebTunnel bridge discovery failed: {exc}")
     except Exception as exc:  # noqa: BLE001 - bridge lines are user input
         parser.error(str(exc))
-    if args.snowflake and not bridges:
-        bridges = [default_snowflake_bridge()]
+    if args.snowflake and not any(bridge.method == "snowflake" for bridge in bridges):
+        # Keep a supplied WebTunnel (or other) bridge after Snowflake so a
+        # failed WebRTC connection can fall back to it.
+        bridges.insert(0, default_snowflake_bridge())
     return TorHTTPClient.create(
         args.cache,
         reuse_circuits=not args.no_reuse,
@@ -419,6 +431,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="FILE",
         help="read bridge lines from a bridges.txt-style file",
+    )
+    parser.add_argument(
+        "--discover-webtunnel",
+        action="store_true",
+        help="fetch a current WebTunnel bridge when no --bridge/--bridges is given",
+    )
+    parser.add_argument(
+        "--bridge-source",
+        choices=BRIDGE_SOURCES,
+        default="auto",
+        help="bridge discovery source: auto (Moat then BridgeDB), moat, or bridgedb",
+    )
+    parser.add_argument(
+        "--discovery-timeout",
+        type=float,
+        default=15.0,
+        metavar="SECONDS",
+        help="timeout for WebTunnel bridge discovery (default: 15)",
     )
     parser.add_argument(
         "--snowflake",

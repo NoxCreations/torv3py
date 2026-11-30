@@ -92,9 +92,9 @@ def parse_charset(content_type: str | None = None, body: bytes = b"") -> str:
         match = _CHARSET.search(content_type)
         if match:
             return match.group(1)
-    match = _META_CHARSET.search(body[:8192])
-    if match:
-        return match.group(1).decode("ascii", "ignore")
+    meta_match = _META_CHARSET.search(body[:8192])
+    if meta_match:
+        return meta_match.group(1).decode("ascii", "ignore")
     return "utf-8"
 
 

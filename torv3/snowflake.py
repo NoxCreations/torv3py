@@ -22,11 +22,44 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
 from .errors import TorConnectionError
 
 SNOWFLAKE_VERSION = "1.0"
 MAX_DATACHANNEL_CHUNK = 16384
+
+
+def _sdp_candidate_count(sdp: str) -> int:
+    return sum(
+        1 for line in sdp.splitlines() if line.strip().startswith("a=candidate:")
+    )
+
+
+def _ice_state_detail(peer) -> str:
+    """Describe the ICE state without assuming an aiortc-specific SDP shape."""
+    local = getattr(peer, "localDescription", None)
+    sdp = getattr(local, "sdp", "") if local is not None else ""
+    return (
+        f"ICE gathering={getattr(peer, 'iceGatheringState', 'unknown')}, "
+        f"ICE connection={getattr(peer, 'iceConnectionState', 'unknown')}, "
+        f"connection={getattr(peer, 'connectionState', 'unknown')}, "
+        f"local candidates={_sdp_candidate_count(sdp or '')}"
+    )
+
+
+def _ice_failure_hint(peer) -> str:
+    local = getattr(peer, "localDescription", None)
+    sdp = getattr(local, "sdp", "") if local is not None else ""
+    if not _sdp_candidate_count(sdp or ""):
+        return (
+            "no local ICE candidates were gathered; UDP may be blocked "
+            "or no STUN server was reachable"
+        )
+    return (
+        "the data channel did not open; UDP may be blocked or no reachable "
+        "STUN/TURN candidate was found"
+    )
 
 
 def _session_description(kind: str, sdp: str) -> str:
@@ -110,8 +143,8 @@ class SnowflakeStream:
         self._closed = False
         self._error: BaseException | None = None
         self._ready = threading.Event()
-        self._pc = None
-        self._channel = None
+        self._pc: Any = None
+        self._channel: Any = None
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._run, name="torv3-snowflake", daemon=True
@@ -139,6 +172,10 @@ class SnowflakeStream:
         finally:
             try:
                 self._loop.run_until_complete(self._close_peer())
+            except BaseException:  # noqa: BLE001 - best effort during teardown
+                pass
+            try:
+                self._loop.run_until_complete(self._cancel_pending_tasks())
             except BaseException:  # noqa: BLE001 - best effort during teardown
                 pass
             with self._cond:
@@ -187,6 +224,11 @@ class SnowflakeStream:
             raise TorConnectionError("Snowflake WebRTC offer was not created")
 
         offer = peer.localDescription.sdp
+        if _sdp_candidate_count(offer) == 0:
+            raise TorConnectionError(
+                "Snowflake ICE gathered no local candidates; UDP may be blocked "
+                f"or no STUN server was reachable ({_ice_state_detail(peer)})"
+            )
         answer = await asyncio.to_thread(self._poll_broker, offer)
         await peer.setRemoteDescription(
             RTCSessionDescription(sdp=answer, type="answer")
@@ -198,12 +240,19 @@ class SnowflakeStream:
                 raise TorConnectionError("Snowflake stream was closed")
             if channel.readyState == "open":
                 return
-            if peer.connectionState in ("failed", "closed"):
+            if (
+                peer.connectionState in ("failed", "closed")
+                or peer.iceConnectionState == "failed"
+            ):
                 raise TorConnectionError(
-                    f"Snowflake WebRTC connection {peer.connectionState}"
+                    "Snowflake WebRTC connection failed "
+                    f"({_ice_state_detail(peer)}); {_ice_failure_hint(peer)}"
                 )
             await asyncio.sleep(0.1)
-        raise TorConnectionError("Snowflake WebRTC connection timed out")
+        raise TorConnectionError(
+            "Snowflake WebRTC connection timed out "
+            f"({_ice_state_detail(peer)}); {_ice_failure_hint(peer)}"
+        )
 
     @staticmethod
     async def _await_ice_gathering(peer, limit: float = 5.0) -> None:
@@ -216,6 +265,20 @@ class SnowflakeStream:
         peer = self._pc
         if peer is not None:
             await peer.close()
+
+    @staticmethod
+    async def _cancel_pending_tasks() -> None:
+        """Stop aiortc's ICE monitor tasks before the event loop is closed."""
+        current = asyncio.current_task()
+        pending = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not current and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _on_message(self, message) -> None:
         data = message if isinstance(message, bytes) else str(message).encode()

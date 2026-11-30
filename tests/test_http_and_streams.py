@@ -263,7 +263,7 @@ class RedirectTests(unittest.TestCase):
             self.replies: list[dict] = []
 
         def _request_once(self, url, *, allow_clearnet, timeout, max_bytes,  # noqa: ANN001
-                          client_auth_key, method, body, headers):
+                          client_auth_key, isolation_key=None, method, body, headers):
             self.calls.append((method, url, body, dict(headers)))
             return self.replies.pop(0)
 
@@ -476,6 +476,20 @@ class AliasAndRequestBodyTests(unittest.TestCase):
         self.assertEqual(calls[0][:3], ("HEAD", "http://a.onion/x", b""))
         self.assertNotIn("content-type", calls[0][3])
 
+    def test_request_body_forwards_isolation_key(self) -> None:
+        calls: list[dict] = []
+
+        class Capture(TorHTTPClient):
+            def __init__(self) -> None:
+                super().__init__(cache_file=None)
+
+            def send(self, method, url, body=b"", **kwargs):  # noqa: ANN001, ANN003
+                calls.append(dict(kwargs))
+                return {"status": 200, "headers": {}, "body": b"", "url": url}
+
+        Capture().request_body("GET", "http://a.onion/x", isolation_key="job-1")
+        self.assertEqual(calls[0]["isolation_key"], "job-1")
+
 
 class StreamCircuit:
     """Circuit fake used by connect() and resolve()."""
@@ -574,7 +588,7 @@ class ConnectTests(unittest.TestCase):
             with self.assertRaises(TorError):
                 client.connect(host, port, allow_clearnet=True)
 
-    def test_onion_stream_uses_rendezvous(self) -> None:
+    def test_onion_stream_closes_the_single_use_introduction_circuit(self) -> None:
         circuit, intro = StreamCircuit(), StreamCircuit()
         client = self.make_client(circuit)
         onion = type("Onion", (), {"hostname": lambda self: "abc.onion"})()

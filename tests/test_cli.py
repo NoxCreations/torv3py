@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import torv3.__main__ as cli
-from torv3.errors import TorError, TorStreamError
+from torv3.errors import TorBridgeDiscoveryError, TorError, TorStreamError
 
 
 class FakeSocket:
@@ -629,6 +629,76 @@ class CommandTests(CliHarness):
         code, _, err = self.run_cli(["--socks-port", "70000"])
         self.assertEqual(code, 2)
         self.assertIn("--socks-port", err)
+
+
+class WebTunnelDiscoveryCliTests(CliHarness):
+    BRIDGE = (
+        "webtunnel 192.0.2.11:443 "
+        "4C17FB532E20B2A8AC199441ECD2B0177B39E4B1 "
+        "url=https://bridge.example/secret"
+    )
+
+    def test_discovery_runs_only_without_explicit_bridges(self) -> None:
+        bridge = cli.parse_bridge_line(self.BRIDGE)
+        with mock.patch.object(
+            cli, "discover_webtunnel_bridges", return_value=[bridge]
+        ) as discover:
+            code, _, _ = self.run_cli(["--discover-webtunnel", "http://a.onion/x"])
+        self.assertEqual(code, 0)
+        discover.assert_called_once_with("auto", timeout=15.0)
+        self.assertEqual(FakeClient.instances[0].options["bridges"], [bridge])
+
+    def test_explicit_bridge_skips_discovery(self) -> None:
+        with mock.patch.object(cli, "discover_webtunnel_bridges") as discover:
+            code, _, _ = self.run_cli(
+                ["--discover-webtunnel", "--bridge", self.BRIDGE, "http://a.onion/x"]
+            )
+        self.assertEqual(code, 0)
+        discover.assert_not_called()
+
+    def test_discovery_source_and_timeout_are_forwarded(self) -> None:
+        bridge = cli.parse_bridge_line(self.BRIDGE)
+        with mock.patch.object(
+            cli, "discover_webtunnel_bridges", return_value=[bridge]
+        ) as discover:
+            code, _, _ = self.run_cli(
+                [
+                    "--discover-webtunnel",
+                    "--bridge-source",
+                    "moat",
+                    "--discovery-timeout",
+                    "3",
+                    "http://a.onion/x",
+                ]
+            )
+        self.assertEqual(code, 0)
+        discover.assert_called_once_with("moat", timeout=3.0)
+
+    def test_discovered_webtunnel_is_a_snowflake_fallback(self) -> None:
+        bridge = cli.parse_bridge_line(self.BRIDGE)
+        with mock.patch.object(
+            cli, "discover_webtunnel_bridges", return_value=[bridge]
+        ):
+            code, _, _ = self.run_cli(
+                ["--discover-webtunnel", "--snowflake", "http://a.onion/x"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [item.method for item in FakeClient.instances[0].options["bridges"]],
+            ["snowflake", "webtunnel"],
+        )
+
+    def test_discovery_failure_is_clear_and_does_not_create_a_client(self) -> None:
+        with mock.patch.object(
+            cli,
+            "discover_webtunnel_bridges",
+            side_effect=TorBridgeDiscoveryError("Moat could not be reached"),
+        ):
+            code, _, err = self.run_cli(["--discover-webtunnel", "http://a.onion/x"])
+        self.assertEqual(code, 2)
+        self.assertIn("WebTunnel bridge discovery failed", err)
+        self.assertIn("Moat could not be reached", err)
+        self.assertEqual(FakeClient.instances, [])
 
 
 class FakeSocks:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import zlib
 from collections.abc import Callable, Iterator
+from typing import Any
 
 from .decoding import _brotli_module
 from .errors import TorError
@@ -25,7 +26,7 @@ class _StreamDecoder:
 
     def __init__(self, encoding: str) -> None:
         self.encoding = encoding.lower()
-        self._decoder = None
+        self._decoder: Any = None
         self._raw = False
         self._brotli = False
         self._pending = b""
@@ -115,7 +116,8 @@ class StreamedResponse:
         self._closed = False
         self._on_close = on_close
 
-        length = (headers.get("content-length") or [None])[0]
+        length_values = headers.get("content-length") or []
+        length = length_values[0] if length_values else None
         self.content_length = (
             int(length)
             if length is not None and str(length).strip().isdigit()
@@ -247,7 +249,9 @@ class StreamedResponse:
         """Read the body and decode it to text; returns ``(text, charset)``."""
         from .decoding import decode_text
 
-        return decode_text(self.read(), (self.headers.get("content-type") or [None])[0])
+        content_type_values = self.headers.get("content-type") or []
+        content_type = content_type_values[0] if content_type_values else None
+        return decode_text(self.read(), content_type)
 
     def write_to(
         self,
