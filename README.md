@@ -572,6 +572,32 @@ reports a transient or nontransient resolution failure.
    certificates are accepted because the onion address authenticates the
    service.
 
+## Hosting a v3 onion service
+
+`torv3.service` can also publish and host a service. It persists the identity
+and descriptor-signing seeds, publishes the descriptor to the responsible
+HSDirs, maintains introduction points, handles `INTRODUCE2`, completes the
+hs-ntor rendezvous, and forwards the resulting stream to a local TCP port.
+
+```python
+from torv3 import TorClient
+from torv3.service import TorOnionService
+
+client = TorClient("consensus.json").bootstrap()
+service = TorOnionService(
+    client, "127.0.0.1", 8080, service_dir="/var/lib/torv3/my-service"
+).start()
+print(service.hostname)
+# ... service runs in background threads ...
+service.stop()
+```
+
+The service directory holds `identity.key`, `signing.key` and `hostname`; the
+key files are mode `0600`. Back up the identity seed: it determines the onion
+address. Client authorization, introduction proof-of-work, vanguards and
+OnionBalance are not implemented. See `docs/onion-service.md` for the full
+protocol coverage and threat model.
+
 ## Security notes
 
 - Consensus and descriptor signatures are verified; relays without an ntor
@@ -594,6 +620,7 @@ reports a transient or nontransient resolution failure.
 ```bash
 python -m unittest discover -s tests -v
 python tests/live_fetch.py      # network required; onion fetch is slow
+python tests/live_onion_service.py  # host and reach a v3 service end to end
 TORV3_LIVE_SWEEP=1 python tests/live_sweep.py   # full API/CLI/SOCKS sweep
 TORV3_LIVE_SNOWFLAKE=1 python tests/live_snowflake.py
 ```
@@ -615,7 +642,7 @@ HEAD/204 short-circuit, redirect rules, `TorSocket` and `RELAY_RESOLVED`
 parsing, and `tests/test_cli.py` covers the command-line flags; all of them run
 offline against fake circuits.
 
-The offline suite is 367 tests and passes on CPython 3.12.8 with `cryptography`
+The offline suite is 379 tests and passes on CPython 3.12.8 with `cryptography`
 50.0.2 (`requests` 2.34.2 is installed for the adapter tests). CI runs `ruff`
 over `torv3`, `tests` and `fuzz`, and `mypy` over `torv3`;
 `.github/workflows/ci.yml` runs the offline suite, lint/type checks and a short

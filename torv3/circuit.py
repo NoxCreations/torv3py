@@ -67,6 +67,7 @@ class CircuitLayer:
         kf: bytes,
         kb: bytes,
         digest_algorithm: str = "sha1",
+        kh: bytes | None = None,
     ) -> None:
         if len(kf) not in (16, 32) or len(kf) != len(kb):
             raise TorProtocolError("Relay keys must both be 16 or both 32 bytes")
@@ -82,6 +83,8 @@ class CircuitLayer:
         self.backward_digest.update(db)
         self.last_forward_digest = b""
         self.last_backward_digest = b""
+        # Shared per-circuit material used by ESTABLISH_INTRO.
+        self.kh = kh
 
     def set_digest(self, payload: bytes) -> bytes:
         zeroed = RelayCell.zero_digest(payload)
@@ -191,7 +194,11 @@ class Circuit:
             server_public,
             auth,
         )
-        circuit.layers.append(CircuitLayer(keys["df"], keys["db"], keys["kf"], keys["kb"]))
+        circuit.layers.append(
+            CircuitLayer(
+                keys["df"], keys["db"], keys["kf"], keys["kb"], kh=keys.get("kh")
+            )
+        )
         circuit.hops.append(first_hop)
         circuit._init_windows()
         return circuit
@@ -223,7 +230,9 @@ class Circuit:
             raise TorProtocolError("CREATE_FAST handshake proof does not match")
 
         circuit.layers.append(
-            CircuitLayer(keys["df"], keys["db"], keys["kf"], keys["kb"])
+            CircuitLayer(
+                keys["df"], keys["db"], keys["kf"], keys["kb"], kh=keys.get("kh")
+            )
         )
         circuit.hops.append(first_hop)
         circuit._init_windows()
@@ -283,7 +292,11 @@ class Circuit:
             server_public,
             auth,
         )
-        self.layers.append(CircuitLayer(keys["df"], keys["db"], keys["kf"], keys["kb"]))
+        self.layers.append(
+            CircuitLayer(
+                keys["df"], keys["db"], keys["kf"], keys["kb"], kh=keys.get("kh")
+            )
+        )
         self.hops.append(hop)
         self._init_windows()
 
@@ -291,6 +304,12 @@ class Circuit:
         self.layers.append(CircuitLayer(df, db, kf, kb, "sha3_256"))
         self.hops.append(self.hops[-1])
         self._init_windows()
+
+    def handshake_digest(self) -> bytes:
+        """Return KH for the last hop, used to authenticate ESTABLISH_INTRO."""
+        if not self.layers or self.layers[-1].kh is None:
+            raise TorProtocolError("Circuit has no handshake digest for ESTABLISH_INTRO")
+        return self.layers[-1].kh
 
     def _init_windows(self) -> None:
         index = len(self.layers) - 1
@@ -505,6 +524,31 @@ class Circuit:
         raise TorError(f"Timed out waiting for relay command {expected_command}")
 
     @_locked
+    def next_relay_event(
+        self, timeout: float = 15.0
+    ) -> tuple[int, int, bytes, int] | None:
+        """Return the next queued relay event from any stream, or ``None``.
+
+        Unlike :meth:`next_stream_event`, this does not assume the caller knows
+        the stream ID.  It is used by hidden-service introduction circuits and
+        by the service side of a rendezvous before the stream is opened.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            for stream_id, queued in self.pending_events.items():
+                if queued:
+                    command, data = queued.pop(0)
+                    return command, stream_id, data, len(self.layers) - 1
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            relay = self.receive_relay_cell(remaining)
+            if relay is None:
+                return None
+            self._dispatch(relay)
+
+    @_locked
     def receive_relay_cell(self, timeout: float = 15.0) -> tuple[int, int, bytes, int] | None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -599,7 +643,28 @@ class Circuit:
 
     def _handle_sendme(self, relay: tuple[int, int, bytes, int]) -> None:
         _, stream_id, data, hop = relay
-        if len(data) < 3 or data[0] != 1:
+        version = data[0] if data else 0
+        if version == 0:
+            # Legacy unauthenticated SENDME: there is no digest to match.  It
+            # still opens one window increment; relays that have not negotiated
+            # proposal-289 use this form for large transfers such as descriptor
+            # uploads.
+            increment = Commands.STREAMWINDOW_INCREMENT if stream_id else Commands.CIRCWINDOW_INCREMENT
+            if stream_id:
+                queue = self.sent_stream_digests.get(stream_id, [])
+                del queue[:increment]
+                self.stream_package_window[stream_id] = (
+                    self.stream_package_window.get(stream_id, Commands.STREAMWINDOW_START)
+                    + increment
+                )
+            else:
+                queue = self.sent_data_digests.get(hop, [])
+                del queue[:increment]
+                self.package_window[hop] = (
+                    self.package_window.get(hop, Commands.CIRCWINDOW_START) + increment
+                )
+            return
+        if len(data) < 3 or version != 1:
             raise TorProtocolError(f"Malformed SENDME cell from hop {hop}")
         length = struct.unpack(">H", data[1:3])[0]
         if length != CircuitLayer.SENDME_TAG_LEN or len(data) < 3 + length:

@@ -25,6 +25,15 @@ from .errors import (
 from .onion import OnionV3, encode_address, parse_address
 from .pool import Channel, CircuitPool
 from .post import TorHTTPClient, TorPostClient
+from .service import (
+    IntroductionPoint,
+    OnionService,
+    ServiceIdentity,
+    TorOnionService,
+    build_descriptor,
+    build_rendezvous1,
+    process_introduce2,
+)
 from .shared_link import SharedLink, SharedLinkCircuit
 from .snowflake import SnowflakeStream
 from .snowflake_tunnel import SnowflakeTunnel
@@ -59,6 +68,13 @@ __all__ = [
     "OnionV3",
     "encode_address",
     "parse_address",
+    "TorOnionService",
+    "OnionService",
+    "ServiceIdentity",
+    "IntroductionPoint",
+    "build_descriptor",
+    "process_introduce2",
+    "build_rendezvous1",
     "TorError",
     "TorBridgeDiscoveryError",
     "TorProtocolError",

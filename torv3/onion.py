@@ -209,6 +209,52 @@ class OnionV3:
             raise TorOnionError("HSDir returned an empty descriptor")
         return response["body"]
 
+    def publish_descriptor(
+        self, hsdir_circuit: Circuit, descriptor: bytes, timeout: float = 45.0
+    ) -> None:
+        """Upload a signed descriptor to one HSDir over a BEGIN_DIR stream."""
+        if len(descriptor) > MAX_DESCRIPTOR_BYTES:
+            raise TorOnionError("Onion descriptor exceeded the size limit")
+        stream_id = hsdir_circuit.begin_stream("", 0, begin_dir=True, timeout=timeout)
+        request = (
+            "POST /tor/hs/3/publish HTTP/1.0\r\n"
+            "Host: hsdir\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            f"Content-Length: {len(descriptor)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + descriptor
+        hsdir_circuit.send_data(stream_id, request)
+
+        deadline = time.monotonic() + timeout
+        raw = bytearray()
+        while time.monotonic() < deadline:
+            try:
+                chunk = hsdir_circuit.read_stream_data_if_available(
+                    stream_id, max(0.1, deadline - time.monotonic())
+                )
+            except TorStreamError:
+                if raw:
+                    break
+                raise
+            if chunk:
+                raw += chunk
+                if len(raw) > MAX_DESCRIPTOR_BYTES:
+                    raise TorOnionError("HSDir publish response is too large")
+            elif raw:
+                break
+
+        hsdir_circuit.close_stream(stream_id)
+        if not raw:
+            raise TorOnionError("HSDir returned an empty publish response")
+        response = parse_http_response(bytes(raw))
+        if response["status"] not in (200, 202):
+            detail = response["body"].decode("utf-8", "replace").strip()
+            if not detail:
+                detail = repr(bytes(raw))[:300]
+            raise TorOnionError(
+                f"HSDir rejected the descriptor with HTTP {response['status']}: {detail}"
+            )
+
     def decrypt_descriptor(self, descriptor: bytes, cookie: bytes = b"") -> dict:
         if len(descriptor) > MAX_DESCRIPTOR_BYTES:
             raise TorOnionError("Onion descriptor exceeded the size limit")
@@ -407,6 +453,8 @@ class OnionV3:
         )
         plaintext += secrets.token_bytes((16 - len(plaintext) % 16) % 16)
         ciphertext = AESCTR(hs_enc_key, b"\x00" * 16).encrypt(plaintext)
+        # The test vectors define the MAC input as H | X | C, where H is the
+        # complete INTRODUCE1 header (legacy key ID through extensions).
         mac = hashlib.sha3_256(
             struct.pack(">Q", 32) + hs_mac_key + header + client_public + ciphertext
         ).digest()
