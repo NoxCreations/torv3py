@@ -129,8 +129,7 @@ def ed25519_scalar_mult(scalar: bytes | int, point: bytes) -> bytes:
     return _ed_encode(result)
 
 
-def ed25519_blind_public_key(public_key: bytes, period_num: int, period_length: int) -> bytes:
-    """HSv3 key blinding (rend-spec-v3 Appendix A)."""
+def _ed25519_blind_factor(public_key: bytes, period_num: int, period_length: int) -> bytes:
     nonce = b"key-blind" + struct.pack(">Q", period_num) + struct.pack(">Q", period_length)
     factor = bytearray(
         hashlib.sha3_256(
@@ -143,10 +142,84 @@ def ed25519_blind_public_key(public_key: bytes, period_num: int, period_length: 
     )
     factor[0] &= 248
     factor[31] = (factor[31] & 63) | 64
+    return bytes(factor)
+
+
+def ed25519_blind_public_key(public_key: bytes, period_num: int, period_length: int) -> bytes:
+    """HSv3 key blinding (rend-spec-v3 Appendix A)."""
     try:
-        return ed25519_scalar_mult(bytes(factor), public_key)
+        return ed25519_scalar_mult(
+            _ed25519_blind_factor(public_key, period_num, period_length), public_key
+        )
     except TorProtocolError as exc:
         raise TorProtocolError(f"Onion service identity key is not a valid Ed25519 point: {exc}") from exc
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    """Return the Ed25519 public key for a 32-byte seed."""
+    if len(seed) != 32:
+        raise TorProtocolError("Ed25519 seed must be 32 bytes")
+    return ed25519_scalar_mult(_ed25519_expand(seed)[0], _ED_BASE)
+
+
+def _ed25519_expand(seed: bytes) -> tuple[int, bytes]:
+    if len(seed) != 32:
+        raise TorProtocolError("Ed25519 seed must be 32 bytes")
+    digest = hashlib.sha512(seed).digest()
+    scalar = bytearray(digest[:32])
+    scalar[0] &= 248
+    scalar[31] = (scalar[31] & 63) | 64
+    return int.from_bytes(scalar, "little"), digest[32:]
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    """Sign *message* with an ordinary Ed25519 seed."""
+    scalar, prefix = _ed25519_expand(seed)
+    public = ed25519_scalar_mult(scalar, _ED_BASE)
+    return _ed25519_sign_scalar(scalar, prefix, public, message)
+
+
+def _ed25519_sign_scalar(scalar: int, prefix: bytes, public: bytes, message: bytes) -> bytes:
+    nonce = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED_L
+    encoded_nonce = ed25519_scalar_mult(nonce, _ED_BASE)
+    challenge = int.from_bytes(
+        hashlib.sha512(encoded_nonce + public + message).digest(), "little"
+    ) % _ED_L
+    response = (nonce + challenge * scalar) % _ED_L
+    return encoded_nonce + response.to_bytes(32, "little")
+
+
+def ed25519_blinded_private_key(
+    seed: bytes, period_num: int, period_length: int
+) -> tuple[int, bytes, bytes]:
+    """Return ``(scalar, prefix, public)`` for a blinded HSv3 signing key."""
+    scalar, prefix = _ed25519_expand(seed)
+    public = ed25519_scalar_mult(scalar, _ED_BASE)
+    factor = int.from_bytes(
+        _ed25519_blind_factor(public, period_num, period_length), "little"
+    )
+    blinded_scalar = (scalar * factor) % _ED_L
+    blinded_public = ed25519_blind_public_key(public, period_num, period_length)
+    return blinded_scalar, prefix, blinded_public
+
+
+def ed25519_sign_blinded(
+    seed: bytes, message: bytes, period_num: int, period_length: int
+) -> bytes:
+    """Sign with the HSv3 time-period blinded private key."""
+    scalar, prefix, public = ed25519_blinded_private_key(seed, period_num, period_length)
+    return _ed25519_sign_scalar(scalar, prefix, public, message)
+
+
+def x25519_public_to_ed25519(public: bytes) -> bytes:
+    """Proposal 228 conversion from a Montgomery u-coordinate to Ed25519."""
+    if len(public) != 32:
+        raise TorProtocolError("X25519 public key must be 32 bytes")
+    u = int.from_bytes(public, "little") % _ED_P
+    if u == _ED_P - 1:
+        raise TorProtocolError("X25519 public key has no Ed25519 equivalent")
+    y = ((u - 1) * pow(u + 1, _ED_P - 2, _ED_P)) % _ED_P
+    return y.to_bytes(32, "little")
 
 
 # ---------------------------------------------------------------------------
@@ -216,12 +289,14 @@ def ntor_client_keys(
         raise TorProtocolError("ntor handshake AUTH verification failed")
 
     key_seed = hmac.new(NTOR_T_KEY, secret, hashlib.sha256).digest()
-    keys = hkdf_expand(key_seed, NTOR_M_EXPAND, 72)
+    keys = hkdf_expand(key_seed, NTOR_M_EXPAND, 92)
     return {
         "df": keys[0:20],
         "db": keys[20:40],
         "kf": keys[40:56],
         "kb": keys[56:72],
+        # The last digest is used as KH by ESTABLISH_INTRO (proposal 357).
+        "kh": keys[72:92],
     }
 
 

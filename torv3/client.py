@@ -515,14 +515,82 @@ class TorClient:
     def _build_exit_channel(
         self, host: str, port: int, exclude: tuple[str, ...] = ()
     ) -> Channel:
-        exit_relay = self.pick_exit(host, port, exclude)
-        with self._phase("circuit"):
-            return Channel(self._build_circuit_to(exit_relay))
+        excluded = list(exclude)
+        attempts = max(1, self.exit_attempts)
+        last: TorError | None = None
+        for attempt in range(attempts):
+            exit_relay = self.pick_exit(host, port, tuple(excluded))
+            try:
+                with self._phase("circuit"):
+                    return Channel(self._build_circuit_to(exit_relay, excluded))
+            except TorError as exc:
+                last = exc
+                if self._failed_fingerprint(exc) != exit_relay.fingerprint:
+                    raise
+                # This exit's ORPort refused the link: no path to the same
+                # relay can work, so try a different exit instead.
+                excluded.append(exit_relay.fingerprint)
+                self.retry_notes.append(
+                    {
+                        "host": host,
+                        "port": port,
+                        "attempt": attempt + 1,
+                        "exit": exit_relay.nickname,
+                        "reason": f"circuit build failed: {exc}",
+                    }
+                )
+                time.sleep(self._retry_delay(attempt + 1))
+        raise TorError(
+            f"Could not build a circuit to any exit for {host}:{port}: "
+            f"{last or 'unknown error'}"
+        )
 
     def _build_any_exit_channel(self) -> Channel:
-        exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"))[0]
-        with self._phase("circuit"):
-            return Channel(self._build_circuit_to(exit_relay))
+        excluded: list[str] = []
+        attempts = max(1, self.exit_attempts)
+        last: TorError | None = None
+        for _ in range(attempts):
+            exit_relay = self.pick_path(1, ("Exit", "Fast", "Running"), excluded)[0]
+            try:
+                with self._phase("circuit"):
+                    return Channel(self._build_circuit_to(exit_relay, excluded))
+            except TorError as exc:
+                last = exc
+                if self._failed_fingerprint(exc) != exit_relay.fingerprint:
+                    raise
+                excluded.append(exit_relay.fingerprint)
+        raise TorError(
+            f"Could not build a circuit to any exit: {last or 'unknown error'}"
+        )
+
+    def _build_circuit_to_selected_relay(
+        self,
+        select,
+        exclude: list[str] | None = None,
+        attempts: int | None = None,
+    ) -> tuple[RelayInfo, Circuit]:
+        """Build a circuit to a relay chosen from a candidate set.
+
+        Onion targets such as introduction and rendezvous points are fixed
+        relays, so a target whose ORPort refuses the link cannot be reached on
+        any path.  Exclude it and select a different relay rather than failing
+        the whole request.
+        """
+        excluded = list(exclude or [])
+        limit = max(1, self.exit_attempts if attempts is None else attempts)
+        last: TorError | None = None
+        for _ in range(limit):
+            target = select(excluded)
+            try:
+                return target, self._build_circuit_to(target, excluded)
+            except TorError as exc:
+                last = exc
+                if self._failed_fingerprint(exc) != target.fingerprint:
+                    raise
+                excluded.append(target.fingerprint)
+        raise TorError(
+            f"Could not build a circuit to any relay: {last or 'unknown error'}"
+        )
 
     def _schedule_prebuild(self) -> None:
         """Warm one generic exit circuit after bootstrap, off the request path."""
@@ -1168,6 +1236,7 @@ class TorClient:
             if bridge is None:
                 link = None
                 circuit = None
+                hop = first
                 try:
                     link = LinkSession.connect(
                         first.address, first.or_port, timeout=15.0
@@ -1176,12 +1245,16 @@ class TorClient:
                     circuit = Circuit.create(link, first, timeout=20.0)
                     for hop in hops[1:]:
                         circuit.extend(hop, timeout=20.0)
-                except TorError:
+                except TorError as exc:
                     if circuit is not None:
                         circuit.close()
                     elif link is not None:
                         link.close()
-                    self.guards.reject(first.fingerprint)
+                    # Record which relay's ORPort failed so the caller can
+                    # retry without it instead of re-picking the same path.
+                    setattr(exc, "failed_relay", hop)
+                    if hop.fingerprint == first.fingerprint:
+                        self.guards.reject(first.fingerprint)
                     raise
                 if self.padding:
                     circuit.enable_padding()
@@ -1231,13 +1304,29 @@ class TorClient:
                 circuit.enable_padding()
             return circuit
 
+    @staticmethod
+    def _failed_fingerprint(exc: BaseException) -> str | None:
+        """The relay whose ORPort failed while building the circuit, if known."""
+        relay = getattr(exc, "failed_relay", None)
+        return getattr(relay, "fingerprint", None)
+
     def _build_circuit_to(self, target: RelayInfo, exclude: list[str] | None = None, attempts: int = 3) -> Circuit:
+        excluded = list(exclude or [])
         last: TorError | None = None
         for _ in range(attempts):
+            hops = self._path_to(target, excluded)
             try:
-                return self.build_circuit(self._path_to(target, exclude))
+                return self.build_circuit(hops)
             except TorError as exc:
                 last = exc
+                fingerprint = self._failed_fingerprint(exc)
+                if fingerprint is None or fingerprint in excluded:
+                    continue
+                if fingerprint == target.fingerprint:
+                    # Another path cannot reach a target whose ORPort refused
+                    # the link; let the caller choose a different relay.
+                    raise
+                excluded.append(fingerprint)
         raise TorError(
             f"Could not build a circuit to {target.nickname}: {last or 'unknown error'}"
         )
@@ -1661,8 +1750,9 @@ class TorClient:
                 f"Descriptor for {onion.hostname()} lists no usable introduction points"
             )
 
-        rendezvous = self.pick_path(1, ("Fast", "Running"))[0]
-        rendezvous_circuit = self._build_circuit_to(rendezvous)
+        rendezvous, rendezvous_circuit = self._build_circuit_to_selected_relay(
+            lambda exclude: self.pick_path(1, ("Fast", "Running"), exclude)[0]
+        )
 
         try:
             cookie = secrets.token_bytes(20)
@@ -1684,7 +1774,10 @@ class TorClient:
             last_status: int | None = None
             last_error: TorError | None = None
 
-            for point in ordered[:3]:
+            introductions = 0
+            for point in ordered:
+                if introductions >= 3:
+                    break
                 intro_relay = self.relay_from_link_specifiers(
                     point["link_specifiers"]
                 )
@@ -1697,6 +1790,14 @@ class TorClient:
                     intro_circuit = self._build_circuit_to(
                         intro_relay, [rendezvous.fingerprint]
                     )
+                except TorError as exc:
+                    # This point's ORPort refused the link, so no path can
+                    # reach it: move on without spending one of the three
+                    # introduction attempts on an unreachable relay.
+                    last_error = exc
+                    continue
+                introductions += 1
+                try:
                     rendezvous_key = rendezvous.ntor_onion_key
                     if rendezvous_key is None:
                         continue

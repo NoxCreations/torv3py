@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from torv3.client import TorClient
 from torv3.directory import RelayInfo, parse_exit_summary, parse_port_list
-from torv3.errors import TorError, TorStreamError
+from torv3.errors import TorConnectionError, TorError, TorStreamError
 from torv3.pool import Channel
 from torv3.stream import (
     REASON_CONNECTREFUSED,
@@ -204,6 +204,65 @@ class ConnectRetryTests(unittest.TestCase):
         with self.assertRaises(TorStreamError):
             client.connect("example.com", 80, allow_clearnet=True, timeout=5.0)
         self.assertEqual(len(self.calls), 1)
+
+
+class BuildFailoverTests(unittest.TestCase):
+    """A relay whose ORPort refuses the build is replaced, not retried."""
+
+    def make_client(self, *relays: RelayInfo) -> TorClient:
+        client = TorClient(cache_file=None, guard_file=None, exit_attempts=3)
+        client.relays = {item.fingerprint: item for item in relays}
+        client._retry_delay = lambda attempt: 0.0  # noqa: ARG005
+        return client
+
+    def test_failed_entry_is_replaced_by_another_guard(self) -> None:
+        guards = [
+            relay(f"guard{index}", flags=("Guard", "Fast", "Running"))
+            for index in range(2)
+        ]
+        exits = [relay("exit1", policy="accept 80"), relay("exit2", policy="accept 80")]
+        client = self.make_client(*guards, *exits)
+        attempted: list[list[str]] = []
+
+        def build(hops):  # noqa: ANN001, ANN202
+            attempted.append([hop.nickname for hop in hops])
+            if len(attempted) == 1:
+                error = TorConnectionError("[Errno 111] Connection refused")
+                error.failed_relay = hops[0]
+                raise error
+            return SimpleNamespace(hops=hops, closed=False)
+
+        client.build_circuit = build
+        circuit = client._build_circuit_to(exits[0])
+        self.assertEqual(len(attempted), 2)
+        self.assertNotEqual(attempted[0][0], attempted[1][0])
+        self.assertEqual(circuit.hops[-1], exits[0])
+
+    def test_refused_exit_is_replaced_instead_of_rebuilt(self) -> None:
+        guards = [
+            relay(f"guard{index}", flags=("Guard", "Fast", "Running"))
+            for index in range(3)
+        ]
+        client = self.make_client(
+            *guards,
+            relay("exit1", policy="accept 80"),
+            relay("exit2", policy="accept 80"),
+        )
+        tried: list[str] = []
+
+        def build(hops):  # noqa: ANN001, ANN202
+            tried.append(hops[-1].fingerprint)
+            if len(tried) == 1:
+                error = TorConnectionError("[Errno 111] Connection refused")
+                error.failed_relay = hops[-1]
+                raise error
+            return SimpleNamespace(hops=hops, closed=False)
+
+        client.build_circuit = build
+        channel = client._build_exit_channel("example.com", 80)
+        self.assertEqual(len(tried), 2)
+        self.assertNotEqual(tried[0], tried[1])
+        self.assertEqual(channel.circuit.hops[-1].fingerprint, tried[1])
 
 
 class ReasonTableTests(unittest.TestCase):

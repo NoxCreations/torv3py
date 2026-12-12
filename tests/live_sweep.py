@@ -39,7 +39,7 @@ def _recv_http(sock: socket.socket) -> bytes:
     return b"".join(chunks)
 
 
-def _socks_get(host: str, port: int, target: str) -> bytes:
+def _socks_get(host: str, port: int, target: str, target_port: int = 80) -> bytes:
     # A fresh circuit for an isolated SOCKS connection can take tens of
     # seconds; keep this above Socks5Server's own connect timeout.
     sock = socket.create_connection((host, port), timeout=150)
@@ -47,7 +47,13 @@ def _socks_get(host: str, port: int, target: str) -> bytes:
         sock.sendall(b"\x05\x01\x00")
         assert sock.recv(2) == b"\x05\x00"
         name = target.encode()
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
+        # *port* is the SOCKS listener; the CONNECT destination is target_port.
+        sock.sendall(
+            b"\x05\x01\x00\x03"
+            + bytes([len(name)])
+            + name
+            + target_port.to_bytes(2, "big")
+        )
         reply = sock.recv(4)
         if len(reply) < 2 or reply[1] != 0:
             raise TorError(f"SOCKS CONNECT failed: {reply!r}")
@@ -129,7 +135,7 @@ def main() -> int:
         )
         host, port = socks.start()
         try:
-            assert _socks_get(host, port, "example.com").startswith(b"HTTP/")
+            assert _socks_get(host, port, "example.com", 80).startswith(b"HTTP/")
         finally:
             socks.stop()
         print("socks: ok")

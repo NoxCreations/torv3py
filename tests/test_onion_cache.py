@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from torv3.cells import Commands
 from torv3.client import TorClient
-from torv3.errors import TorOnionError
+from torv3.errors import TorConnectionError, TorDirectoryError, TorOnionError
 
 
 class FakeOnion:
@@ -77,8 +77,9 @@ class FakeRendezvousCircuit:
 
 
 class FakeIntroCircuit:
-    def __init__(self, fail: bool) -> None:
+    def __init__(self, fail: bool, reply: bytes = b"\x00\x00") -> None:
         self.fail = fail
+        self.reply = reply
         self.closed = False
 
     def send_relay(self, command, stream_id, data, hop=None, early=False):  # noqa: ANN001, ARG002
@@ -87,7 +88,7 @@ class FakeIntroCircuit:
     def wait_for_relay(self, expected_command, timeout):  # noqa: ANN001, ARG002
         if self.fail:
             raise TorOnionError("introduction circuit failed")
-        return (expected_command, 0, b"\x00\x00", 2)
+        return (expected_command, 0, self.reply, 2)
 
     def hop_count(self) -> int:
         return 3
@@ -165,6 +166,132 @@ class OnionCacheTests(unittest.TestCase):
 
         self.assertEqual(fetches["count"], 2)
         self.assertEqual(builds["intro"], 4)
+
+
+class OnionTargetFailoverTests(unittest.TestCase):
+    """A target relay whose ORPort refuses the link is replaced, not retried.
+
+    Introduction and rendezvous points are fixed relays, so a refused link is
+    fatal for that relay.  The orchestration must move on to another relay
+    instead of failing the whole request.
+    """
+
+    def make_client(self, relays, intro_points):
+        client = TorClient(None, guard_file=None)
+        client.exit_attempts = 3
+        picks: list[tuple[str, ...]] = []
+
+        def pick(hops, flags=(), exclude=()):  # noqa: ANN001, ANN202, ARG001
+            picks.append(tuple(exclude))
+            for candidate in relays:
+                if candidate.fingerprint not in exclude:
+                    return [candidate]
+            raise TorDirectoryError("no usable relay left")
+
+        def fetch(onion, timeout):  # noqa: ANN001, ARG001
+            return (
+                b"descriptor",
+                {"revision": 1, "introduction_points": intro_points},
+            )
+
+        client.pick_path = pick
+        client.relay_from_link_specifiers = (
+            lambda specs: specs[0] if specs else None  # noqa: ARG005
+        )
+        client._fetch_onion_descriptor = fetch
+        return client, picks
+
+    @staticmethod
+    def refusing(target, error_type=TorConnectionError):  # noqa: ANN001, ANN205
+        error = error_type("[Errno 111] Connection refused")
+        error.failed_relay = target
+        return error
+
+    def test_refused_rendezvous_relay_is_replaced(self) -> None:
+        refused = FakeRelay("RV" * 20)
+        healthy = FakeRelay("RW" * 20)
+        intro = FakeRelay("IN" * 20)
+        client, picks = self.make_client(
+            [refused, healthy], [{"link_specifiers": [intro]}]
+        )
+        built: list[FakeRelay] = []
+
+        def build(target, exclude=None, attempts=3):  # noqa: ANN001, ARG001
+            built.append(target)
+            if target is refused:
+                raise self.refusing(target)
+            if target is intro:
+                return FakeIntroCircuit(fail=False)
+            return FakeRendezvousCircuit()
+
+        client._build_circuit_to = build
+        with patch("torv3.client.link_specifiers_for", return_value=[]):
+            circuit, intro_circuit = client._onion_rendezvous(FakeOnion(), 1.0)
+        intro_circuit.close()
+
+        self.assertEqual(built, [refused, healthy, intro])
+        self.assertEqual(picks[1], (refused.fingerprint,))
+        self.assertIsInstance(circuit, FakeRendezvousCircuit)
+        self.assertFalse(circuit.closed)
+
+    def test_refused_introduction_point_costs_no_attempt(self) -> None:
+        intro = FakeRelay("IN" * 20)
+        refused = [FakeRelay(f"REFUSED{index:03d}") for index in range(4)]
+        healthy = FakeRelay("HEALTHY" * 10)
+        points = [{"link_specifiers": [relay]} for relay in refused + [healthy]]
+        client, _ = self.make_client([intro], points)
+        built: list[FakeRelay] = []
+
+        def build(target, exclude=None, attempts=3):  # noqa: ANN001, ARG001
+            built.append(target)
+            if target in refused:
+                raise self.refusing(target)
+            if target is healthy:
+                return FakeIntroCircuit(fail=False)
+            return FakeRendezvousCircuit()
+
+        client._build_circuit_to = build
+
+        class Ordered:  # keep the descriptor order: four refusals, then success
+            def shuffle(self, items):  # noqa: ANN001, ARG002
+                pass
+
+        with (
+            patch("torv3.client.link_specifiers_for", return_value=[]),
+            patch("torv3.client.secrets.SystemRandom", Ordered),
+        ):
+            circuit, intro_circuit = client._onion_rendezvous(FakeOnion(), 1.0)
+        intro_circuit.close()
+        circuit.close()
+
+        # All four unreachable points are skipped and the fifth one answers,
+        # instead of the request dying once three builds have failed.
+        self.assertEqual(len(built), 6)
+        self.assertEqual(built[-1], healthy)
+        self.assertEqual(set(built[1:-1]), set(refused))
+
+    def test_rejected_introductions_stay_bounded(self) -> None:
+        intro = FakeRelay("IN" * 20)
+        points = [
+            {"link_specifiers": [FakeRelay(f"POINT{index:03d}")]} for index in range(6)
+        ]
+        client, _ = self.make_client([intro], points)
+        refused_builds = 0
+
+        def build(target, exclude=None, attempts=3):  # noqa: ANN001, ARG001
+            nonlocal refused_builds
+            if target is intro:
+                return FakeRendezvousCircuit()
+            refused_builds += 1
+            return FakeIntroCircuit(fail=False, reply=b"\x00\x01")
+
+        client._build_circuit_to = build
+        with patch("torv3.client.link_specifiers_for", return_value=[]):
+            with self.assertRaises(TorOnionError):
+                client._onion_rendezvous(FakeOnion(), 1.0)
+
+        # Introduction points that do answer still cost one of three attempts.
+        self.assertEqual(refused_builds, 3)
 
 
 class PersistedOnionCacheTests(unittest.TestCase):
