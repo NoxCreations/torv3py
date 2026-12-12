@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import socket
 import ssl
 import time
+from typing import TYPE_CHECKING
 
-from .circuit import Circuit
 from .errors import TorConnectionError, TorStreamError
+
+if TYPE_CHECKING:  # avoid importing circuit -> link -> transport at runtime
+    from .circuit import Circuit
 
 
 class CircuitStream:
@@ -25,6 +29,46 @@ class CircuitStream:
 
     def close(self) -> None:
         self.circuit.close_stream(self.stream_id)
+
+
+class SocketStream:
+    """A plain TCP socket exposed like a circuit stream.
+
+    ``read_available`` returns ``None`` when the timeout expires and ``b""``
+    only at end of stream, which the link layer needs to tell a quiet relay
+    from a closed one.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.eof = False
+
+    def write(self, data: bytes) -> None:
+        try:
+            self.sock.sendall(data)
+        except OSError as exc:
+            raise TorConnectionError(f"Failed to write to the relay connection: {exc}") from exc
+
+    def read_available(self, timeout: float) -> bytes | None:
+        try:
+            self.sock.settimeout(max(0.01, timeout))
+            data = self.sock.recv(65536)
+        except (TimeoutError, socket.timeout):
+            return None
+        except OSError as exc:
+            raise TorConnectionError(f"Failed to read from the relay connection: {exc}") from exc
+        if not data:
+            self.eof = True
+        return data
+
+    def read(self, timeout: float) -> bytes:
+        return self.read_available(timeout) or b""
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 class TLSStream:
@@ -49,6 +93,7 @@ class TLSStream:
             server_side=False,
             server_hostname=host if verify else None,
         )
+        self.eof = False
         self._handshake()
 
     def _flush(self) -> None:
@@ -97,24 +142,33 @@ class TLSStream:
             except ssl.SSLError as exc:
                 raise TorConnectionError(f"TLS write to {self.host} failed: {exc}") from exc
 
-    def read(self, timeout: float) -> bytes:
+    def read_available(self, timeout: float) -> bytes | None:
+        """Return available plaintext, ``b""`` at EOF, or ``None`` on timeout."""
         deadline = time.monotonic() + max(0.01, timeout)
         while True:
             try:
                 data = self.ssl_object.read(16384)
                 self._flush()
+                if not data:
+                    self.eof = True
                 return data
             except ssl.SSLWantReadError:
                 self._flush()
                 if time.monotonic() >= deadline:
-                    return b""
+                    return None
                 self._pump(max(0.05, deadline - time.monotonic()))
             except ssl.SSLWantWriteError:
                 self._flush()
+                if time.monotonic() >= deadline:
+                    return None
             except ssl.SSLZeroReturnError:
+                self.eof = True
                 return b""
             except ssl.SSLError as exc:
                 raise TorStreamError(f"TLS read from {self.host} failed: {exc}") from exc
+
+    def read(self, timeout: float) -> bytes:
+        return self.read_available(timeout) or b""
 
     def close(self) -> None:
         try:

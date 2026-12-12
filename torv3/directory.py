@@ -9,13 +9,15 @@ import json
 import os
 import re
 import socket
-import struct
+import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .certs import CERT_TYPE_ID_SIGNING, parse_ed25519_cert  # noqa: F401  (re-exported)
-from .crypto import rsa_pkcs1_der, rsa_verify
+from .consdiff import apply_consensus_diff, looks_like_diff, signed_digest
+from .crypto import ed25519_verify, rsa_pkcs1_der, rsa_verify
 from .errors import TorConnectionError, TorDirectoryError
 
 AUTHORITIES: tuple[tuple[str, str, int], ...] = (
@@ -47,6 +49,22 @@ MICRODESC_PATH = "/tor/micro/d/"
 AUTHORITY_KEYS_PATH = "/tor/keys/all"
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_MICRODESC_BATCH = 90
+# Bounds for untrusted directory documents.  They are deliberately generous
+# for real consensuses but small enough that a malicious peer cannot make the
+# client allocate arbitrary memory merely by sending a huge line or document.
+MAX_CONSENSUS_BYTES = 16 * 1024 * 1024
+MAX_CONSENSUS_RELAYS = 20_000
+MAX_CONSENSUS_LINES = 500_000
+MAX_CONSENSUS_PARAMS = 4_096
+MAX_MICRODESC_BYTES = 20 * 1024 * 1024
+MAX_MICRODESC_COUNT = 20_000
+MAX_SERVER_DESCRIPTOR_BYTES = 256 * 1024
+MAX_AUTHORITY_CERT_BYTES = 64 * 1024
+MAX_HTTP_HEADER_BYTES = 64 * 1024
+MAX_HTTP_HEADER_LINES = 512
+MAX_HTTP_HEADER_LINE_BYTES = 8 * 1024
+MAX_CACHE_BYTES = 64 * 1024 * 1024
+MAX_PORT_RANGES = 1_024
 CACHE_VERSION = 1
 CACHE_MAGIC = b"TORV3CACHE\n"
 
@@ -64,8 +82,32 @@ def _b64_nopad(value: bytes) -> str:
     return base64.b64encode(value).decode().rstrip("=")
 
 
+def _unpack_cache(raw: bytes) -> bytes | None:
+    """Gunzip a cache payload without allowing an unbounded gzip bomb."""
+    if not raw.startswith(CACHE_MAGIC):
+        return raw
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        output = decompressor.decompress(
+            raw[len(CACHE_MAGIC) :], MAX_CACHE_BYTES + 1
+        )
+        if (
+            len(output) > MAX_CACHE_BYTES
+            or decompressor.unconsumed_tail
+        ):
+            return None
+        output += decompressor.flush(MAX_CACHE_BYTES + 1 - len(output))
+    except zlib.error:
+        return None
+    if len(output) > MAX_CACHE_BYTES:
+        return None
+    return output
+
+
 def parse_http_response(raw: bytes) -> dict:
     """Split an HTTP/1.x response into status, headers, and decoded body."""
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise TorDirectoryError("HTTP response exceeded the size limit")
     header_end = raw.find(b"\r\n\r\n")
     separator = 4
     if header_end < 0:
@@ -73,10 +115,16 @@ def parse_http_response(raw: bytes) -> dict:
         separator = 2
     if header_end < 0:
         return {"status": 0, "headers": {}, "body": raw}
+    if header_end > MAX_HTTP_HEADER_BYTES:
+        raise TorDirectoryError("HTTP response header block is too large")
 
     head = raw[:header_end].decode("latin-1", "replace")
     body = raw[header_end + separator :]
     lines = re.split(r"\r?\n", head)
+    if len(lines) > MAX_HTTP_HEADER_LINES:
+        raise TorDirectoryError("HTTP response has too many header lines")
+    if any(len(line) > MAX_HTTP_HEADER_LINE_BYTES for line in lines):
+        raise TorDirectoryError("HTTP response header line is too long")
 
     status = 0
     if lines:
@@ -108,16 +156,26 @@ def decode_chunked(body: bytes) -> bytes:
         size_line = body[offset:line_end].split(b";", 1)[0].strip()
         if not re.fullmatch(rb"[0-9a-fA-F]+", size_line):
             break
+        if len(size_line) > 16:
+            break
         size = int(size_line, 16)
         offset = line_end + 2
         if size == 0:
             break
+        if size > MAX_RESPONSE_BYTES - len(output):
+            raise TorDirectoryError("Chunked response exceeded the size limit")
         output += body[offset : offset + size]
         offset += size + 2
     return bytes(output)
 
 
-def http_get(host: str, port: int, path: str, redirects: int = 3) -> bytes:
+def http_get(
+    host: str,
+    port: int,
+    path: str,
+    redirects: int = 3,
+    headers: dict[str, str] | None = None,
+) -> bytes:
     """Plain-HTTP GET against a directory authority."""
     try:
         sock = socket.create_connection((host, port), timeout=8.0)
@@ -126,11 +184,15 @@ def http_get(host: str, port: int, path: str, redirects: int = 3) -> bytes:
 
     try:
         sock.settimeout(20.0)
+        extra = "".join(
+            f"{name}: {value}\r\n" for name, value in (headers or {}).items()
+        )
         request = (
             f"GET {path} HTTP/1.0\r\n"
             f"Host: {host}\r\n"
             "User-Agent: torv3-python/1.0\r\n"
             "Accept-Encoding: identity\r\n"
+            f"{extra}"
             "Connection: close\r\n\r\n"
         ).encode()
         sock.sendall(request)
@@ -174,7 +236,13 @@ def http_get(host: str, port: int, path: str, redirects: int = 3) -> bytes:
                 new_path += "?" + target.query
             if any(ord(c) < 0x20 or ord(c) == 0x7F for c in new_path):
                 raise TorDirectoryError("Directory redirect contains control characters")
-            return http_get(target.hostname, target.port or 80, new_path, redirects - 1)
+            return http_get(
+                target.hostname,
+                target.port or 80,
+                new_path,
+                redirects - 1,
+                headers,
+            )
 
     if status != 200:
         raise TorDirectoryError(f"Directory returned HTTP {status} for {path}")
@@ -198,6 +266,8 @@ class AuthorityCert:
 
     @classmethod
     def parse(cls, document: str, pinned: list[str]) -> "AuthorityCert":
+        if len(document) > MAX_AUTHORITY_CERT_BYTES:
+            raise TorDirectoryError("Authority certificate is too large")
         document = document.strip("\r\n")
         if not re.match(r"^dir-key-certificate-version 3\r?\n", document):
             raise TorDirectoryError("Not a version 3 authority key certificate")
@@ -295,6 +365,11 @@ class RelayInfo:
     ed25519_id: bytes | None = None
     bandwidth: int = 0
     microdesc_digest: str | None = None
+    # Exit-policy summaries from the microdescriptor (dir-spec §3.2.1):
+    # "accept 80,443" / "reject 1-1024" for IPv4, and "p6" for IPv6 where a
+    # missing line means "reject 1-65535".
+    exit_summary: str | None = None
+    ipv6_exit_summary: str | None = None
 
     def has_flag(self, flag: str) -> bool:
         return flag in self.flags
@@ -315,6 +390,24 @@ class RelayInfo:
     def endpoint(self) -> str:
         return f"{self.address}:{self.or_port}"
 
+    def accepts_port(self, port: int, *, ipv6: bool = False) -> bool | None:
+        """Whether the published summary suggests this exit takes *port*.
+
+        Returns ``None`` when no IPv4 summary was published (old consensus
+        methods), so the caller can decide how optimistic to be.  For IPv6 a
+        missing ``p6`` line is specified as "reject 1-65535", i.e. ``False``.
+        """
+        if ipv6 and self.ipv6_exit_summary is None:
+            return False
+        parsed = parse_exit_summary(
+            self.ipv6_exit_summary if ipv6 else self.exit_summary
+        )
+        if parsed is None:
+            return None
+        action, ranges = parsed
+        inside = any(low <= port <= high for low, high in ranges)
+        return inside if action == "accept" else not inside
+
 
 # ---------------------------------------------------------------------------
 # Consensus and microdescriptors
@@ -322,6 +415,10 @@ class RelayInfo:
 
 
 def verify_consensus(text: str, certs: dict[str, AuthorityCert]) -> bool:
+    if len(text) > MAX_CONSENSUS_BYTES:
+        return False
+    if text.count("\n") + 1 > MAX_CONSENSUS_LINES:
+        return False
     if not re.search(r"^network-status-version 3(?:[ \t]+microdesc)?\r?$", text, re.M):
         return False
 
@@ -383,6 +480,12 @@ def _consensus_time(value: str) -> int:
 
 
 def parse_consensus(text: str) -> dict:
+    if len(text) > MAX_CONSENSUS_BYTES:
+        raise TorDirectoryError("Consensus exceeded the size limit")
+    if text.count("\n") + 1 > MAX_CONSENSUS_LINES:
+        raise TorDirectoryError("Consensus has too many lines")
+    lines = re.split(r"\r?\n", text)
+
     relays: dict[str, RelayInfo] = {}
     params: dict[str, str] = {}
     valid_after = 0
@@ -391,8 +494,11 @@ def parse_consensus(text: str) -> dict:
     previous_shared_random: bytes | None = None
     current: RelayInfo | None = None
 
-    for line in re.split(r"\r?\n", text):
+    for line in lines:
         if not line:
+            continue
+        if len(line) > MAX_HTTP_HEADER_LINE_BYTES:
+            current = None
             continue
 
         if line.startswith("shared-rand-current-value ") or line.startswith(
@@ -419,19 +525,26 @@ def parse_consensus(text: str) -> dict:
             continue
         if line.startswith("params "):
             for pair in line[7:].split():
-                if "=" in pair:
+                if "=" in pair and len(params) < MAX_CONSENSUS_PARAMS:
                     key, value = pair.split("=", 1)
                     params[key] = value
             continue
 
         if line.startswith("r "):
+            if len(relays) >= MAX_CONSENSUS_RELAYS:
+                raise TorDirectoryError("Consensus has too many relays")
             parts = line.split()
             fields = len(parts)
             if fields == 9:
-                address, or_port, dir_port = parts[6], int(parts[7]), int(parts[8])
+                address, port_fields = parts[6], parts[7:9]
             elif fields == 8:
-                address, or_port, dir_port = parts[5], int(parts[6]), int(parts[7])
+                address, port_fields = parts[5], parts[6:8]
             else:
+                current = None
+                continue
+            try:
+                or_port, dir_port = (int(value) for value in port_fields)
+            except ValueError:
                 current = None
                 continue
 
@@ -479,7 +592,7 @@ def parse_consensus(text: str) -> dict:
             continue
 
         if line.startswith("s "):
-            current.flags = line[2:].split()
+            current.flags = line[2:].split()[:64]
             continue
 
         if line.startswith("w "):
@@ -502,19 +615,205 @@ def parse_consensus(text: str) -> dict:
     }
 
 
+def parse_port_list(spec: str) -> list[tuple[int, int]]:
+    """Parse a microdescriptor PortList such as ``80,443,1000-2000``."""
+    if len(spec) > MAX_HTTP_HEADER_LINE_BYTES:
+        raise TorDirectoryError("Port list is too long")
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
+        if len(ranges) >= MAX_PORT_RANGES:
+            raise TorDirectoryError("Port list has too many ranges")
+        part = part.strip()
+        if not part:
+            continue
+        if part == "*":
+            ranges.append((1, 65535))
+            continue
+        if "-" in part:
+            low, _, high = part.partition("-")
+            try:
+                ranges.append((int(low), int(high)))
+            except ValueError:
+                continue
+        else:
+            try:
+                port = int(part)
+            except ValueError:
+                continue
+            ranges.append((port, port))
+    return ranges
+
+
+def parse_exit_summary(summary: str | None) -> tuple[str, list[tuple[int, int]]] | None:
+    """Split a microdescriptor exit summary into its action and port ranges."""
+    if not summary or len(summary) > MAX_HTTP_HEADER_LINE_BYTES:
+        return None
+    action, _, ports = summary.strip().partition(" ")
+    if action not in ("accept", "reject"):
+        return None
+    return action, parse_port_list(ports)
+
+
+def _unpadded_b64(value: str) -> bytes:
+    """Decode base64 whose terminating ``=``s were stripped."""
+    compact = re.sub(r"\s+", "", value)
+    compact += "=" * ((4 - len(compact) % 4) % 4)
+    try:
+        return base64.b64decode(compact, validate=True)
+    except ValueError as exc:
+        raise TorDirectoryError("Malformed base64 in a server descriptor") from exc
+
+
+def _descriptor_pem(document: str, field: str) -> str:
+    pattern = (
+        rf"^{re.escape(field)}\s*\n"
+        r"(-----BEGIN [A-Z0-9 ]+-----\s*.*?-----END [A-Z0-9 ]+-----)"
+    )
+    match = re.search(pattern, document, re.S | re.M)
+    if not match:
+        raise TorDirectoryError(f"Server descriptor is missing {field}")
+    return match.group(1)
+
+
+def _descriptor_cert(pem: str):
+    match = re.search(
+        r"-----BEGIN ED25519 CERT-----\s*(.*?)-----END ED25519 CERT-----",
+        pem,
+        re.S,
+    )
+    if not match:
+        raise TorDirectoryError("Malformed identity-ed25519 certificate")
+    raw = _unpadded_b64(match.group(1))
+    wrapped = (
+        "-----BEGIN ED25519 CERT-----\n"
+        + base64.encodebytes(raw).decode()
+        + "-----END ED25519 CERT-----\n"
+    )
+    return parse_ed25519_cert(wrapped)
+
+
+def verify_server_descriptor(
+    text: str, expected_fingerprint: str | None = None
+) -> RelayInfo:
+    """Parse and fully verify a router (server) descriptor.
+
+    The descriptor size is bounded before any regular expression or signature
+    verification runs; the same function verifies bridge descriptors supplied
+    by the network.
+
+    Checks the RSA identity signature and fingerprint, the ed25519 identity
+    certificate and the descriptor's ed25519 signature.  Bridges are pinned by
+    the fingerprint in their bridge line, so a bridge descriptor is only
+    accepted when it belongs to that identity.
+    """
+    if len(text) > MAX_SERVER_DESCRIPTOR_BYTES:
+        raise TorDirectoryError("Server descriptor exceeded the size limit")
+    document = text.replace("\r\n", "\n").strip("\n") + "\n"
+    router = re.search(
+        r"^router (\S+) (\S+) (\d+) (\d+) (\d+)", document, re.M
+    )
+    if not router:
+        raise TorDirectoryError("Not a server descriptor")
+    nickname, address = router.group(1), router.group(2)
+    or_port, dir_port = int(router.group(3)), int(router.group(5))
+
+    signing_key = _descriptor_pem(document, "signing-key")
+    fingerprint = fingerprint_of(signing_key)
+    declared = re.search(r"^fingerprint ([0-9A-Fa-f ]+)$", document, re.M)
+    if declared:
+        declared_digits = re.sub(r"\s+", "", declared.group(1)).upper()
+        if declared_digits != fingerprint:
+            raise TorDirectoryError("Descriptor fingerprint does not match its signing key")
+    if expected_fingerprint is not None:
+        expected = re.sub(r"\s+", "", expected_fingerprint).upper()
+        if fingerprint != expected:
+            raise TorDirectoryError(
+                f"Bridge descriptor fingerprint {fingerprint} does not match "
+                f"the bridge line's {expected}"
+            )
+
+    identity_cert = _descriptor_cert(_descriptor_pem(document, "identity-ed25519"))
+    if identity_cert.type != 4:
+        raise TorDirectoryError("identity-ed25519 is not a type 4 certificate")
+    master_match = re.search(r"^master-key-ed25519 (\S+)$", document, re.M)
+    if not master_match:
+        raise TorDirectoryError("Server descriptor has no ed25519 master key")
+    identity = _unpadded_b64(master_match.group(1))
+    if len(identity) != 32:
+        raise TorDirectoryError("Malformed ed25519 master key")
+    if identity_cert.extensions.get(4) != identity:
+        raise TorDirectoryError("identity-ed25519 does not certify the master key")
+    if not ed25519_verify(identity, identity_cert.raw[:-64], identity_cert.signature):
+        raise TorDirectoryError("identity-ed25519 certificate signature is invalid")
+
+    ed_marker = "\nrouter-sig-ed25519 "
+    ed_position = document.find(ed_marker)
+    if ed_position < 0:
+        raise TorDirectoryError("Server descriptor has no router-sig-ed25519")
+    ed_signature = _unpadded_b64(document[ed_position + len(ed_marker) :].split("\n", 1)[0])
+    signed_ed = document[: ed_position + len(ed_marker)].encode("latin-1")
+    digest = hashlib.sha256(b"Tor router descriptor signature v1" + signed_ed).digest()
+    if not ed25519_verify(identity_cert.key, digest, ed_signature):
+        raise TorDirectoryError("router-sig-ed25519 signature is invalid")
+
+    rsa_marker = "\nrouter-signature\n"
+    rsa_position = document.find(rsa_marker)
+    if rsa_position < 0:
+        raise TorDirectoryError("Server descriptor has no router-signature")
+    signature_pem = _descriptor_pem(document, "router-signature")
+    signature_match = re.search(
+        r"-----BEGIN SIGNATURE-----\s*(.*?)-----END SIGNATURE-----",
+        signature_pem,
+        re.S,
+    )
+    if not signature_match:
+        raise TorDirectoryError("Malformed router-signature")
+    rsa_signature = _unpadded_b64(signature_match.group(1))
+    signed_rsa = document[: rsa_position + len(rsa_marker)].encode("latin-1")
+    if not rsa_verify(signed_rsa, rsa_signature, signing_key, "sha1"):
+        raise TorDirectoryError("router-signature is invalid")
+
+    ntor_match = re.search(r"^ntor-onion-key (\S+)$", document, re.M)
+    if not ntor_match:
+        raise TorDirectoryError("Server descriptor has no ntor-onion-key")
+    ntor_onion_key = _unpadded_b64(ntor_match.group(1))
+    if len(ntor_onion_key) != 32:
+        raise TorDirectoryError("Malformed ntor-onion-key")
+
+    return RelayInfo(
+        nickname=nickname,
+        fingerprint=fingerprint,
+        identity_digest=bytes.fromhex(fingerprint),
+        address=address,
+        or_port=or_port,
+        dir_port=dir_port,
+        flags=["Guard", "Running"],
+        ntor_onion_key=ntor_onion_key,
+        ed25519_id=identity,
+    )
+
+
 def parse_microdescriptors(text: bytes) -> dict[str, dict]:
+    if len(text) > MAX_MICRODESC_BYTES:
+        raise TorDirectoryError("Microdescriptor response exceeded the size limit")
     text = text.replace(b"\r\n", b"\n")
     result: dict[str, dict] = {}
+    if text.count(b"onion-key\n") > MAX_MICRODESC_COUNT:
+        raise TorDirectoryError("Microdescriptor response has too many blocks")
 
     blocks = re.split(rb"(?m)(?=^onion-key\n)", text)
     for block in blocks:
         block = block.strip(b"\n")
         if not block or b"\n" not in block:
             continue
+        if len(block) > MAX_SERVER_DESCRIPTOR_BYTES:
+            continue
         block += b"\n"
         digest = _b64_nopad(hashlib.sha256(block).digest())
         ntor: bytes | None = None
         ed: bytes | None = None
+        exit_ports: str | None = None
+        ipv6_exit_ports: str | None = None
         for line in block.split(b"\n"):
             if line.startswith(b"ntor-onion-key "):
                 try:
@@ -530,7 +829,16 @@ def parse_microdescriptors(text: bytes) -> dict[str, dict]:
                     raw = b""
                 if len(raw) == 32:
                     ed = raw
-        result[digest] = {"ntor": ntor, "ed25519": ed}
+            elif line.startswith(b"p6 "):
+                ipv6_exit_ports = line[3:].decode("ascii", "replace").strip()
+            elif line.startswith(b"p "):
+                exit_ports = line[2:].decode("ascii", "replace").strip()
+        result[digest] = {
+            "ntor": ntor,
+            "ed25519": ed,
+            "exit_ports": exit_ports,
+            "ipv6_exit_ports": ipv6_exit_ports,
+        }
 
     return result
 
@@ -541,12 +849,26 @@ def parse_microdescriptors(text: bytes) -> dict[str, dict]:
 
 
 class DirectoryFetcher:
-    def __init__(self, cache_file: str | None = None) -> None:
+    def __init__(
+        self,
+        cache_file: str | None = None,
+        fetcher=None,
+    ) -> None:
         self.cache_file = cache_file
+        # ``fetcher`` has http_get's signature; a bridge-using client supplies
+        # one that can reach a directory document through a bridge.
+        self._fetcher = fetcher or http_get
         self._microdesc_authority: tuple[str, int] | None = None
         self._microdesc_cache: dict[str, dict] = {}
+        self._microdesc_lock = threading.RLock()
         self._microdesc_file = cache_file + ".micro" if cache_file else None
+        # The most recent consensus we held, even once it is too old to use:
+        # it is the base a consensus diff is applied to.
+        self._consensus: bytes | None = None
+        self.consensus_diffs = 0
+        self.consensus_unchanged = 0
         self._load_microdescs()
+        self._load_cached_consensus()
 
     # -- public API ---------------------------------------------------------
 
@@ -567,11 +889,13 @@ class DirectoryFetcher:
 
     def fetch_microdescriptors(self, relays: list[RelayInfo]) -> None:
         """Fetch the microdescriptors for exactly these relays (one batch)."""
-        wanted = {
-            relay.microdesc_digest
-            for relay in relays
-            if relay.microdesc_digest and relay.microdesc_digest not in self._microdesc_cache
-        }
+        with self._microdesc_lock:
+            wanted = {
+                relay.microdesc_digest
+                for relay in relays
+                if relay.microdesc_digest
+                and relay.microdesc_digest not in self._microdesc_cache
+            }
         pending = [digest for digest in wanted if digest]
 
         for start in range(0, len(pending), MAX_MICRODESC_BATCH):
@@ -579,7 +903,7 @@ class DirectoryFetcher:
             body: bytes | None = None
             for _, address, port in self._ordered_authorities():
                 try:
-                    body = http_get(address, port, MICRODESC_PATH + "-".join(batch))
+                    body = self._fetcher(address, port, MICRODESC_PATH + "-".join(batch))
                     self._microdesc_authority = (address, port)
                     break
                 except (OSError, TorConnectionError, TorDirectoryError):
@@ -588,21 +912,27 @@ class DirectoryFetcher:
                 continue
 
             blocks = parse_microdescriptors(body)
-            self._microdesc_cache.update(blocks)
-            missing = [digest for digest in batch if digest not in self._microdesc_cache]
-            if missing and len(blocks) == len(batch):
-                for index, digest in enumerate(batch):
-                    if digest not in self._microdesc_cache and index < len(blocks):
-                        self._microdesc_cache[digest] = list(blocks.values())[index]
+            with self._microdesc_lock:
+                self._microdesc_cache.update(blocks)
+                missing = [digest for digest in batch if digest not in self._microdesc_cache]
+                if missing and len(blocks) == len(batch):
+                    for index, digest in enumerate(batch):
+                        if digest not in self._microdesc_cache and index < len(blocks):
+                            self._microdesc_cache[digest] = list(blocks.values())[index]
 
-        for relay in relays:
-            if not relay.microdesc_digest:
-                continue
-            fields = self._microdesc_cache.get(relay.microdesc_digest)
-            if fields:
-                relay.ntor_onion_key = fields.get("ntor")
-                if relay.ed25519_id is None:
-                    relay.ed25519_id = fields.get("ed25519")
+        with self._microdesc_lock:
+            for relay in relays:
+                if not relay.microdesc_digest:
+                    continue
+                fields = self._microdesc_cache.get(relay.microdesc_digest)
+                if fields:
+                    relay.ntor_onion_key = fields.get("ntor")
+                    if relay.ed25519_id is None:
+                        relay.ed25519_id = fields.get("ed25519")
+                    if relay.exit_summary is None:
+                        relay.exit_summary = fields.get("exit_ports")
+                    if relay.ipv6_exit_summary is None:
+                        relay.ipv6_exit_summary = fields.get("ipv6_exit_ports")
 
         self._save_microdescs()
 
@@ -611,10 +941,19 @@ class DirectoryFetcher:
             return
         try:
             with open(self._microdesc_file, encoding="utf-8") as handle:
-                data = json.load(handle)
+                raw = handle.read(MAX_CACHE_BYTES + 1)
+            if len(raw) > MAX_CACHE_BYTES:
+                return
+            data = json.loads(raw)
         except (OSError, ValueError):
             return
-        if data.get("version") != 1 or not isinstance(data.get("descriptors"), dict):
+        if not isinstance(data, dict):
+            return
+        # Version 2 stores the exit-policy summaries; a version-1 cache has to
+        # be refetched or every relay would look like it has no policy.
+        if data.get("version") != 2 or not isinstance(data.get("descriptors"), dict):
+            return
+        if len(data["descriptors"]) > MAX_MICRODESC_COUNT:
             return
 
         for digest, fields in data["descriptors"].items():
@@ -629,7 +968,12 @@ class DirectoryFetcher:
                 ntor = None
             if ed is not None and len(ed) != 32:
                 ed = None
-            self._microdesc_cache[digest] = {"ntor": ntor, "ed25519": ed}
+            self._microdesc_cache[digest] = {
+                "ntor": ntor,
+                "ed25519": ed,
+                "exit_ports": fields.get("exit_ports"),
+                "ipv6_exit_ports": fields.get("ipv6_exit_ports"),
+            }
 
     def _save_microdescs(self) -> None:
         if not self._microdesc_file or not self._microdesc_cache:
@@ -637,20 +981,24 @@ class DirectoryFetcher:
         try:
             directory = os.path.dirname(os.path.abspath(self._microdesc_file))
             os.makedirs(directory, exist_ok=True)
-            payload = {
-                "version": 1,
-                "descriptors": {
-                    digest: {
-                        "ntor": base64.b64encode(fields["ntor"]).decode()
-                        if fields.get("ntor")
-                        else None,
-                        "ed25519": base64.b64encode(fields["ed25519"]).decode()
-                        if fields.get("ed25519")
-                        else None,
-                    }
-                    for digest, fields in self._microdesc_cache.items()
-                },
-            }
+            with self._microdesc_lock:
+                snapshot = dict(self._microdesc_cache)
+                payload = {
+                    "version": 2,
+                    "descriptors": {
+                        digest: {
+                            "ntor": base64.b64encode(fields["ntor"]).decode()
+                            if fields.get("ntor")
+                            else None,
+                            "ed25519": base64.b64encode(fields["ed25519"]).decode()
+                            if fields.get("ed25519")
+                            else None,
+                            "exit_ports": fields.get("exit_ports"),
+                            "ipv6_exit_ports": fields.get("ipv6_exit_ports"),
+                        }
+                        for digest, fields in snapshot.items()
+                    },
+                }
             temp = self._microdesc_file + ".tmp"
             with open(temp, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
@@ -670,7 +1018,7 @@ class DirectoryFetcher:
             if len(certs) >= required:
                 break
             try:
-                body = http_get(address, port, AUTHORITY_KEYS_PATH).decode("latin-1")
+                body = self._fetcher(address, port, AUTHORITY_KEYS_PATH).decode("latin-1")
                 for document in re.split(r"\n(?=dir-key-certificate-version 3\r?\n)", body):
                     try:
                         cert = AuthorityCert.parse(document, pinned)
@@ -691,25 +1039,68 @@ class DirectoryFetcher:
         self, certs: dict[str, AuthorityCert]
     ) -> tuple[str, dict]:
         errors: list[str] = []
+        base = self._consensus
+
+        # Prefer a diff against the consensus we already hold.  The authority
+        # may ignore the header and return a full document; both are fine.
+        if base is not None:
+            digest = signed_digest(base).hex().upper()
+            for nickname, address, port in AUTHORITIES:
+                try:
+                    body = self._fetcher(
+                        address,
+                        port,
+                        CONSENSUS_PATH,
+                        headers={"x-or-diff-from-consensus": digest},
+                    )
+                    if looks_like_diff(body):
+                        body = apply_consensus_diff(base, body)
+                        self.consensus_diffs += 1
+                    return self._accept_consensus(body, certs)
+                except (OSError, TorConnectionError, TorDirectoryError) as exc:
+                    # 304 means the authority has no newer consensus: our copy
+                    # is current, so re-verify and keep it instead of
+                    # downloading the whole document again.
+                    if (
+                        isinstance(exc, TorDirectoryError)
+                        and "HTTP 304" in str(exc)
+                        and self._consensus is not None
+                    ):
+                        try:
+                            parsed = self._accept_consensus(self._consensus, certs)
+                            self.consensus_unchanged += 1
+                            return parsed
+                        except TorDirectoryError as stale:
+                            errors.append(f"{nickname} unchanged consensus: {stale}")
+                            break
+                    errors.append(f"{nickname} diff: {exc}")
 
         for nickname, address, port in AUTHORITIES:
             try:
-                body = http_get(address, port, CONSENSUS_PATH).decode("latin-1")
-                if not verify_consensus(body, certs):
-                    raise TorDirectoryError("Consensus lacks a majority of valid signatures")
-                parsed = parse_consensus(body)
-                if not parsed["relays"]:
-                    raise TorDirectoryError("Consensus lists no relays")
-                if parsed["flavor"] != "microdesc":
-                    raise TorDirectoryError("Authority served the ns flavor, not microdesc")
-                if not consensus_is_fresh(parsed["valid_after"], parsed["fresh_until"]):
-                    raise TorDirectoryError("Consensus is outside its validity window")
-                return body, parsed
+                body = self._fetcher(address, port, CONSENSUS_PATH)
+                return self._accept_consensus(body, certs)
             except (OSError, TorConnectionError, TorDirectoryError) as exc:
                 errors.append(f"{nickname}: {exc}")
 
         detail = "; ".join(errors[:4])
         raise TorDirectoryError(f"Could not fetch a consensus from any authority: {detail}")
+
+    def _accept_consensus(
+        self, raw: bytes, certs: dict[str, AuthorityCert]
+    ) -> tuple[str, dict]:
+        """Verify one fetched (or patched) consensus and remember it."""
+        body = raw.decode("latin-1")
+        if not verify_consensus(body, certs):
+            raise TorDirectoryError("Consensus lacks a majority of valid signatures")
+        parsed = parse_consensus(body)
+        if not parsed["relays"]:
+            raise TorDirectoryError("Consensus lists no relays")
+        if parsed["flavor"] != "microdesc":
+            raise TorDirectoryError("Authority served the ns flavor, not microdesc")
+        if not consensus_is_fresh(parsed["valid_after"], parsed["fresh_until"]):
+            raise TorDirectoryError("Consensus is outside its validity window")
+        self._consensus = raw
+        return body, parsed
 
     def _ordered_authorities(self) -> list[tuple[str, str, int]]:
         if self._microdesc_authority is None:
@@ -723,28 +1114,51 @@ class DirectoryFetcher:
 
     # -- cache --------------------------------------------------------------
 
+    def _load_cached_consensus(self) -> None:
+        """Load the raw cached consensus, fresh or not, as a diff base."""
+        if not self.cache_file:
+            return
+        try:
+            with open(self.cache_file, "rb") as handle:
+                raw = handle.read(MAX_CACHE_BYTES + 1)
+        except OSError:
+            return
+        if not raw or len(raw) > MAX_CACHE_BYTES:
+            return
+        unpacked = _unpack_cache(raw)
+        if unpacked is None:
+            return
+        raw = unpacked
+        try:
+            data = json.loads(raw.decode())
+            if not isinstance(data, dict):
+                return
+            consensus = base64.b64decode(data.get("consensus", ""), validate=True)
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return
+        if consensus.startswith(b"network-status-version"):
+            self._consensus = consensus
+
     def _read_cache(self, ttl: int) -> dict | None:
         if not self.cache_file:
             return None
         try:
             with open(self.cache_file, "rb") as handle:
-                raw = handle.read()
+                raw = handle.read(MAX_CACHE_BYTES + 1)
         except OSError:
             return None
-        if not raw:
+        if not raw or len(raw) > MAX_CACHE_BYTES:
             return None
-
-        if raw.startswith(CACHE_MAGIC):
-            try:
-                raw = gzip.decompress(raw[len(CACHE_MAGIC) :])
-            except OSError:
-                return None
+        unpacked = _unpack_cache(raw)
+        if unpacked is None:
+            return None
+        raw = unpacked
 
         try:
             data = json.loads(raw.decode())
         except (ValueError, UnicodeDecodeError):
             return None
-        if data.get("version") != CACHE_VERSION:
+        if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
             return None
 
         fetched_at = int(data.get("fetched_at", 0))
@@ -755,7 +1169,6 @@ class DirectoryFetcher:
 
         try:
             consensus = base64.b64decode(data.get("consensus", ""), validate=True).decode("latin-1")
-            microdescs = base64.b64decode(data.get("microdescs", ""), validate=True)
             certs: dict[str, AuthorityCert] = {}
             for encoded in data.get("certs", []):
                 document = base64.b64decode(encoded, validate=True).decode("latin-1")
@@ -772,6 +1185,7 @@ class DirectoryFetcher:
             parsed["valid_after"], parsed["fresh_until"]
         ):
             return None
+        self._consensus = consensus.encode("latin-1")
 
         parsed["relays"] = {
             fp: relay for fp, relay in parsed["relays"].items() if relay.is_selectable()

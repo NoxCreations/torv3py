@@ -6,6 +6,7 @@ import base64
 import re
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .crypto import ed25519_verify
@@ -67,6 +68,53 @@ def parse_ed25519_cert(pem: str) -> Ed25519Cert:
         signature=raw[-64:],
         raw=raw,
     )
+
+
+def build_ed25519_cert(
+    cert_type: int,
+    key: bytes,
+    signer: Callable[[bytes], bytes],
+    extensions: dict[int, bytes] | None = None,
+    expires: int | None = None,
+) -> str:
+    """Build a PEM Ed25519 certificate (cert-spec.txt).
+
+    *signer* signs the unsigned certificate body and must return a 64-byte
+    Ed25519 signature.  Extension headers are ``LEN | TYPE | FLAGS`` followed
+    by the extension body; all extensions here are critical and untyped.
+    """
+    if len(key) != 32:
+        raise TorProtocolError("Ed25519 certificate key must be 32 bytes")
+    if cert_type < 0 or cert_type > 255:
+        raise TorProtocolError("Ed25519 certificate type is out of range")
+    if expires is None:
+        expires = int(time.time()) + 3 * 3600
+    hours = max(0, expires // 3600)
+
+    ext_items = extensions or {}
+    if len(ext_items) > 255:
+        raise TorProtocolError("Too many Ed25519 certificate extensions")
+    if any(len(value) > 0xFFFF for value in ext_items.values()):
+        raise TorProtocolError("Ed25519 certificate extension is too large")
+    ext_bytes = b"".join(
+        struct.pack(">H", len(value)) + bytes([ext_type, 0]) + value
+        for ext_type, value in sorted(ext_items.items())
+    )
+
+    body = (
+        b"\x01"
+        + bytes([cert_type])
+        + struct.pack(">I", hours)
+        + b"\x01"
+        + key
+        + bytes([len(ext_items)])
+        + ext_bytes
+    )
+    signature = signer(body)
+    if len(signature) != 64:
+        raise TorProtocolError("Ed25519 certificate signer returned an invalid signature")
+    encoded = base64.encodebytes(body + signature).decode("ascii")
+    return f"-----BEGIN ED25519 CERT-----\n{encoded}-----END ED25519 CERT-----\n"
 
 
 def cert_key(certificate: str) -> bytes:
