@@ -53,6 +53,15 @@ The implementation follows rend-spec-v3:
   directional keys reversed for the service.
 - `RELAY_BEGIN`/`RELAY_CONNECTED`/`RELAY_DATA`/`RELAY_END` forwarding to the
   configured local TCP target.
+- Introduction circuits use the client's ORPort-refusal failover. A candidate
+  introduction relay that refuses the TCP link is dropped, replaced with
+  another relay, and not picked again while the service refreshes its
+  introduction points.
+
+The rendezvous point is chosen by the client and named in its link
+specifiers, so the service cannot replace it. If the service cannot reach that
+relay, the request fails and the client has to retry with a new rendezvous
+point; the service has no alternative path to offer.
 
 The offline tests cover descriptor construction and parsing, identity
 persistence, hs-ntor key agreement, MAC rejection and forwarding to a real

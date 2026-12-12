@@ -171,6 +171,17 @@ fail immediately. Retries are bounded by `--exit-attempts` and back off
 summaries are cached with the consensus, so after the first lookup selection
 needs no extra fetch.
 
+A build can also fail before any stream exists. When a relay refuses the TCP
+link to its ORPort, the client charges the failure to that relay and rebuilds
+the circuit without it, up to `--exit-attempts` times, instead of failing the
+request. A refused entry guard is retired, so later circuits do not pick it
+again. The same rule covers `.onion` targets: an introduction circuit whose
+introduction point refuses TCP moves on to the next point in the descriptor
+without spending one of the three introduction attempts, and a rendezvous
+circuit whose relay refuses TCP is rebuilt with a different rendezvous relay.
+A relay that simply cannot be reached on any path is dropped from the attempt,
+not retried.
+
 ### SOCKS5 listener
 
 `--socks-port PORT` serves SOCKS5 (RFC 1928) instead of making a request, so
@@ -642,7 +653,7 @@ HEAD/204 short-circuit, redirect rules, `TorSocket` and `RELAY_RESOLVED`
 parsing, and `tests/test_cli.py` covers the command-line flags; all of them run
 offline against fake circuits.
 
-The offline suite is 379 tests and passes on CPython 3.12.8 with `cryptography`
+The offline suite is 385 tests and passes on CPython 3.12.8 with `cryptography`
 50.0.2 (`requests` 2.34.2 is installed for the adapter tests). CI runs `ruff`
 over `torv3`, `tests` and `fuzz`, and `mypy` over `torv3`;
 `.github/workflows/ci.yml` runs the offline suite, lint/type checks and a short
