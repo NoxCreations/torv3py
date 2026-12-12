@@ -1252,7 +1252,7 @@ class TorClient:
                         link.close()
                     # Record which relay's ORPort failed so the caller can
                     # retry without it instead of re-picking the same path.
-                    exc.failed_relay = hop
+                    setattr(exc, "failed_relay", hop)
                     if hop.fingerprint == first.fingerprint:
                         self.guards.reject(first.fingerprint)
                     raise
